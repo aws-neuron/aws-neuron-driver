@@ -86,6 +86,8 @@ enum nsysfsmetric_non_nds_ids { // The metrics needed by sysfs metrics but not s
 	NON_NDS_OTHER_FW_API_VERSION,
 	NON_NDS_OTHER_FW_BUILD,
 	NON_NDS_OTHER_RESET,
+	NON_NDS_OTHER_TEMPERATURE,
+	NON_NDS_HEALTH_STATUS_OVERALL_HEALTH_RAW,
 };
 
 struct neuron_device;
@@ -123,12 +125,10 @@ struct nsysfsmetric_node { // represent a subdirectory in sysfs
 struct nsysfsmetric_metrics { // per neuron_device
     struct neuron_device *nd;
     struct nsysfsmetric_node root; // represent the neuron device
-    struct nsysfsmetric_node *dynamic_metrics_dirs[MAX_NC_PER_DEVICE];
     struct nsysfsmetric_counter nrt_metrics[MAX_METRIC_ID][MAX_NC_PER_DEVICE]; // runtime metrics per NC, indiced by metric_id and nc_id
     struct nsysfsmetric_counter nrt_nd_metrics[MAX_METRIC_ID]; // runtime metrics for whole ND, indiced by metric_id
     // nc_id should be -1 to use nrt_nd_metrics, and should be a valid neuron core ID to use nrt_metrics
     struct nsysfsmetric_counter dev_metrics[MAX_METRIC_ID]; // TODO: the device metrics
-    uint64_t bitmap; // store the dynamic metrics to be added
 
     // Cached misc RAM register values for stats/hardware/health_status/.
     // Updated periodically from the metrics thread; sysfs reads return cached values.
@@ -181,14 +181,6 @@ struct nsysfsmetric_node *nsysfsmetric_init_and_add_one_node(struct nsysfsmetric
                                                             int nc_id,
                                                             int attr_info_tbl_cnt,
                                                             const nsysfsmetric_attr_info_t *attr_info_tbl);
-
-/**
- * nsysfsmetric_init_and_add_dynamic_counter_nodes() - add all new dynamic metrics requested by runtime under each neuron device directory
- * 
- * @param nd: The pointer to the neuron_device
- * @param ds_val: the value from datastore to be aggregated with the current bitmap
- */
-int nsysfsmetric_init_and_add_dynamic_counter_nodes(struct neuron_device *nd, uint64_t ds_val);
 
 /**
  * nsysfsmetric_inc_counter() - Increment the counter with metric_id for neuron_device nd and neuron core nc_id by delta

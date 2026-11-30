@@ -18,6 +18,7 @@
 #include "neuron_metrics.h"
 #include "neuron_device.h"
 #include "neuron_dhal.h"
+#include "neuron_fw_io.h"
 #include "neuron_power.h"
 #include "neuron_sysfs_metrics.h"
 
@@ -1093,6 +1094,11 @@ static int nmetric_thread_fn(void *arg)
 		// do not attempt to post metrics if the device isn't operational
 		if (nd->device_state != NEURON_DEVICE_STATE_READY) {
 			continue;
+		}
+
+		// NOTE: the ack blocks this thread for seconds
+		if (nd->misc_ram_version_stale) {
+			fw_io_report_misc_ram_version(nd);
 		}
 
 		// There are some metrics that we sample at a relatively higher frequency.  Do that here.

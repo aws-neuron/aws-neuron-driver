@@ -48,6 +48,12 @@
  */
 #define REG_SDMA_MODEL_ROBERT_TXDF 0x800
 
+/* tdma_model_udma_timeout_ctrl:
+ *        0:0 - use_new_wr_timeout
+ *        1:1 - use_new_rd_timeout
+ */
+#define REG_SDMA_MODEL_UDMA_TIMEOUT_CTRL_OFFSET 0xd24
+
 /** Initialize the SDMA.
  *
  * @param[in,out] sdma  - SDMA handle to initialize
@@ -74,6 +80,9 @@ static inline int sdma_init_engine(void __iomem *regs_base)
 
 	// adjust number of beats outstanding config for backpressure
 	reg_write32(regs_base + REG_SDMA_MODEL_ROBERT_TXDF, 0x26);
+
+	// disable udma_timeout_ctrl
+	reg_write32(regs_base + REG_SDMA_MODEL_UDMA_TIMEOUT_CTRL_OFFSET, 0);
 
 	return 0;
 }

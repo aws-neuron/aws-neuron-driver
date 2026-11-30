@@ -65,6 +65,10 @@ int wc_enable = 1;
 module_param(wc_enable, int, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
 MODULE_PARM_DESC(wc_enable, "enable write combining");
 
+int dynamic_hbm_sizing = 0;
+module_param(dynamic_hbm_sizing, int, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
+MODULE_PARM_DESC(dynamic_hbm_sizing, "derive HBM size from the dram BAR size");
+
 // number of devices managed
 static atomic_t device_count = ATOMIC_INIT(0);
 
@@ -164,6 +168,15 @@ static int neuron_pci_device_init(struct neuron_device *nd)
 	if (ret)
 		goto fail_mpset;
 
+	// fw_io buffers are allocated from the mpset, and the reset below issues fw_io
+	// requests that use them, so set up fw_io after mpset and before reset.
+	nd->fw_io_ctx = fw_io_setup(nd);
+	if (nd->fw_io_ctx == NULL) {
+		pr_err("fw_io initialization failed");
+		ret = -ENODEV;
+		goto fail_fw_io;
+	}
+
 	ret = nnq_init_storage(nd);
 	if (ret)
 		goto fail_nq_mc;
@@ -191,13 +204,13 @@ fail_start_ncs:
 fail_chardev:
 	nnq_destroy_storage(nd);
 fail_nq_mc:
+	fw_io_destroy((struct fw_io_ctx *)nd->fw_io_ctx);
+	nd->fw_io_ctx = NULL;
+fail_fw_io:
 	mpset_destructor(&nd->mpset);
 fail_mpset:
 	nmch_handle_cleanup(nd);
 fail_mch:
-	if (nd->fw_io_ctx)
-		fw_io_destroy((struct fw_io_ctx *)nd->fw_io_ctx);
-	nd->fw_io_ctx = NULL;
 	return ret;
 }
 
@@ -215,13 +228,16 @@ static int neuron_pci_device_close(struct neuron_device *nd)
 	nnq_destroy_storage(nd);
 	ndmar_close(nd);
 	neuron_ds_destroy(&nd->datastore);
+
+	// tear down fw_io before the mpset that backs its buffers
+	if (nd->fw_io_ctx)
+		fw_io_destroy((struct fw_io_ctx *)nd->fw_io_ctx);
+	nd->fw_io_ctx = NULL;
+
 	mpset_destructor(&nd->mpset);
 	nmch_handle_cleanup(nd);
 
-	if (nd->fw_io_ctx)
-		fw_io_destroy((struct fw_io_ctx *)nd->fw_io_ctx);
-
-	nd->fw_io_ctx = NULL;
+	mutex_destroy(&nd->secure_mode.lock);
 	mutex_destroy(&nd->lock);
 	return 0;
 }
@@ -410,6 +426,8 @@ static int neuron_pci_probe(struct pci_dev *dev, const struct pci_device_id *id)
 		goto fail_alloc_nd_mem;
 	}
 	mutex_init(&nd->lock);
+	mutex_init(&nd->secure_mode.lock);
+	fw_metrics_init(nd);
 
     nmetric_init_driver_metrics(nd);
 
@@ -480,17 +498,12 @@ static int neuron_pci_probe(struct pci_dev *dev, const struct pci_device_id *id)
 #else
 	nd->device_index = atomic_add_return(1, &device_count) - 1;
 #endif
-	nd->fw_io_ctx = fw_io_setup(nd->npdev.bar0, nd->npdev.bar0_size,
-				    nd->npdev.bar2, nd->npdev.bar2_size);
-	if (nd->fw_io_ctx == NULL) {
-		pr_err("readless read initialization failed");
-		ret = -ENODEV;
-		goto fail_bar4_resource;
-	}
-
 	ret = ndhal->ndhal_pci.neuron_pci_get_device_id(nd, dev); // get device id from the device for V2
 	if (ret)
 		goto fail_bar4_resource;
+
+	// before neuron_pci_device_init() creates the sysfs nodes that read the stats
+	npower_init_stats(nd);
 
 	ret = neuron_pci_device_init(nd);
 	if (ret)
@@ -512,10 +525,6 @@ static int neuron_pci_probe(struct pci_dev *dev, const struct pci_device_id *id)
 	if (ret)
 		goto fail_memset_mc;
 
-	// initialize the firmware layout reader before the metrics thread that polls it.
-	// never fails - unsupported setups leave the reader disabled
-	fw_layout_init(nd);
-
 	if (nmetric_log_posts != 0) {
 		// initialize metric aggregation and posting
 		ret = nmetric_init(nd);
@@ -532,7 +541,6 @@ static int neuron_pci_probe(struct pci_dev *dev, const struct pci_device_id *id)
 
 fail_nmetric_resource:
 	nmetric_stop_thread(nd);
-	fw_layout_destroy(nd);
 	mc_free(&nd->memset_mc);
 fail_memset_mc:
 	mc_free(&nd->ndma_q_dummy_mc);
@@ -550,6 +558,7 @@ fail_bar0_map:
 	pci_disable_device(dev);
 fail_dhal_init:
 fail_enable:
+	mutex_destroy(&nd->secure_mode.lock);
 	mutex_destroy(&nd->lock);
 	neuron_log_destroy( nd);
 	kvfree(nd);
@@ -571,9 +580,6 @@ static void neuron_pci_remove(struct pci_dev *dev)
 	neuron_ham_throttle_destroy(nd);
 
 	nmetric_stop_thread(nd);
-
-	// after the metrics thread is stopped nothing polls the firmware layout
-	fw_layout_destroy(nd);
 
     ndhal->ndhal_ext_cleanup();
 

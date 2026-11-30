@@ -27,6 +27,7 @@ enum neuron_efa_version {
 extern struct neuron_device *neuron_devices[MAX_NEURON_DEVICE_COUNT];
 extern int total_neuron_devices;
 extern int wc_enable;
+extern int dynamic_hbm_sizing;
 
 /**
  * neuron_pci_get_device() - Returns devices associated with given index.

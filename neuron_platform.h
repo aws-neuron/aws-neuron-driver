@@ -108,6 +108,8 @@ struct neuron_platform_desc {
 	enum neuron_platform_type type;
 	enum neuron_platform_family family;
 
+	u64 pci_host_base;
+
 	struct neuron_platform_routing_config routing_config;
 	u8 device_count;
 	u8 default_node_cnt;

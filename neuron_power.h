@@ -50,9 +50,11 @@ struct neuron_power_samples {
 enum neuron_power_stats_status { FOREACH_POWER_STATUS(GENERATE_ENUM) };
 
 /**
- * Min and max values for power utilization, expressed in basis points.
+ * Min and max values for power utilization, expressed in basis points. Firmware with
+ * MISC_RAM_FEATURE_POWER_ABOVE_FULL_SCALE reports up to 200%, see npower_max_util_bips().
  */
 #define NEURON_MAX_POWER_UTIL_BIPS (100 * 100)
+#define NEURON_MAX_POWER_ABOVE_FULL_SCALE_UTIL_BIPS (200 * 100)
 #define NEURON_MIN_POWER_UTIL_BIPS 0
 
 /**
@@ -84,7 +86,7 @@ struct neuron_power_stats {
 /**
  * Per-die state recorded by the sampler each tick.
  *
- *   GOOD       - read succeeded and util_bips <= NEURON_MAX_POWER_UTIL_BIPS.
+ *   GOOD       - read succeeded and util_bips <= npower_max_util_bips().
  *   READ_ERROR - the firmware read returned a nonzero error.
  *   BOGUS      - the read succeeded but util_bips was out of range.
  */

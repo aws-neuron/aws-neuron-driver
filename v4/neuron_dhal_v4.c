@@ -16,7 +16,6 @@
 #include "../neuron_dma.h"
 #include "../neuron_pci.h"
 #include "../v3/neuron_pelect.h"
-#include "neuron_fw_metrics.h"
 
 
 // TOP SP addresses are sparse on chip adjust to accommodate the table macro
@@ -210,9 +209,12 @@ static void mpset_set_dram_and_mpset_info_v4(struct neuron_mempool_set *mpset, u
 	device_dram_addr[2] = V4_HBM_2_BASE;
 	device_dram_addr[3] = V4_HBM_3_BASE;
 
-	if (narch_is_qemu()) {
-		// Allow qemu setups to dynamically allocate their HBM sizes
-		const u64 msize = ndhal->ndhal_pci.dram_bar_size / 4;
+	if (dynamic_hbm_sizing) {
+		// Derive per-HBM size from the dram BAR size (see dynamic_hbm_sizing module param)
+		u64 msize = ndhal->ndhal_pci.dram_bar_size / 4;
+		if (msize > V4_HBM_ACTIVE_SIZE) {
+			msize = V4_HBM_ACTIVE_SIZE;
+		}
 		device_dram_size[0] = msize;
 		device_dram_size[1] = msize;
 		device_dram_size[2] = msize;
@@ -253,7 +255,7 @@ static void mpset_set_dram_and_mpset_info_v4(struct neuron_mempool_set *mpset, u
  */
 static int mmap_get_bar4_offset_v4(u64 start_addr, u64 size, u64 *offset)
 {
-	u64 hbm_dist = narch_is_qemu() ? (ndhal->ndhal_pci.dram_bar_size / 4) : V4_HBM_SIZE;
+	u64 hbm_dist = dynamic_hbm_sizing ? (ndhal->ndhal_pci.dram_bar_size / 4) : V4_HBM_SIZE;
 
 	if (start_addr >= V4_HBM_0_BASE && start_addr + size <= V4_HBM_0_BASE + V4_HBM_ACTIVE_SIZE)
 		*offset = start_addr;
@@ -285,6 +287,7 @@ static const u32 v4_torus_routing_id_to_user_id[] = {
 static const struct neuron_platform_desc v4_platform_std = {
 	.type = NEURON_PLATFORM_TYPE_STD,
 	.family = NEURON_PLATFORM_FAMILY_NONE,
+	.pci_host_base = V4_PCIE_A0_BASE,
 	.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_TABLE, .table = { v4_torus_routing_id_to_user_id, V4_ROUTING_ID_TBL_SZ } },
 	.device_count = 16,
 	.default_node_cnt = 0,
@@ -351,6 +354,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.instance_names = v4_ultraserver_instance_names,
 		.type = NEURON_PLATFORM_TYPE_ULTRASERVER,
 		.family = NEURON_PLATFORM_FAMILY_TRN2_ULTRASERVER, /* trn3p.48xlarge is a dev platform on the deprecation path; use TRN2_ULTRASERVER as it is the publicly documented family for the trn2u topology */
+		.pci_host_base = V4_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_TABLE, .table = { v4_torus_routing_id_to_user_id, V4_ROUTING_ID_TBL_SZ } },
 		.device_count = 16,
 		.default_node_cnt = 4,
@@ -366,6 +370,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.instance_names = v4_pds_v2_switch_instance_names,
 		.type = NEURON_PLATFORM_TYPE_PDS,
 		.family = NEURON_PLATFORM_FAMILY_TRN3_GEN1_ULTRASERVER,
+		.pci_host_base = V4_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 16,
 		.default_node_cnt = 4,
@@ -381,6 +386,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.instance_names = v4_pds_v1_switch_instance_names,
 		.type = NEURON_PLATFORM_TYPE_PDS,
 		.family = NEURON_PLATFORM_FAMILY_TRN3_GEN1_ULTRASERVER,
+		.pci_host_base = V4_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 16,
 		.default_node_cnt = 4,
@@ -396,6 +402,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.instance_names = v4_max_v2_switch_instance_names,
 		.type = NEURON_PLATFORM_TYPE_MAX,
 		.family = NEURON_PLATFORM_FAMILY_TRN3_GEN2_ULTRASERVER,
+		.pci_host_base = V4_PCIE_A1_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 4,
 		.default_node_cnt = 1,
@@ -410,6 +417,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.instance_names = v4_max_v1_switch_instance_names,
 		.type = NEURON_PLATFORM_TYPE_MAX,
 		.family = NEURON_PLATFORM_FAMILY_TRN3_GEN2_ULTRASERVER,
+		.pci_host_base = V4_PCIE_A1_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 4,
 		.default_node_cnt = 1,
@@ -423,6 +431,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 	{
 		.instance_names = v4_3xl_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
+		.pci_host_base = V4_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 1,
 		.default_node_cnt = 0,
@@ -450,6 +459,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.instance_names = v4_qemu_max_instance_names,
 		.type = NEURON_PLATFORM_TYPE_MAX,
 		.family = NEURON_PLATFORM_FAMILY_TRN3_GEN2_ULTRASERVER,
+		.pci_host_base = V4_PCIE_A1_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 4,
 		.default_node_cnt = 1,
@@ -710,8 +720,14 @@ int ndhal_register_funcs_v4(void) {
 	}
 
 	ndhal->ndhal_arch.platform = ndhal_select_platform_v4();
+	ndhal->ndhal_address_map.pci_host_base = ndhal->ndhal_arch.platform->pci_host_base;
 	ndhal->ndhal_fw_io.new_readless_read_min_api_version = 6;
-	fw_metrics_init_reader_v4();
+	ndhal->ndhal_fw_io.get_num_host_iatu_regions_min_api_version = 0x1B;
+	// highest supported misc ram version we advertise to firmware. 
+	// - We don't need to bump it on features newer fw always enables
+	// - We MUST bump it to enable features fw gates by driver support
+	ndhal->ndhal_fw_io.max_misc_ram_version = 0x19;
+	ndhal->ndhal_fw_io.feature_min_misc_ram_ver[MISC_RAM_FEATURE_FW_METRICS] = 0x19;
 	ndhal->ndhal_pci.neuron_pci_get_device_id = neuron_pci_get_device_id_v4;
 	ndhal->ndhal_pci.neuron_pci_device_id_to_rid_map = neuron_pci_device_id_to_rid_map_v4;
 	ndhal->ndhal_npe.npe_neighbor_eng_ids = npe_neighbor_eng_ids_v4;
@@ -729,7 +745,10 @@ int ndhal_register_funcs_v4(void) {
 	ndhal->ndhal_address_map.hbm_active_size = V4_HBM_ACTIVE_SIZE;
 	ndhal->ndhal_address_map.supported_lnc_degrees = BIT(1) | BIT(2);
 
-	if (narch_is_emu()) {
+	if (narch_is_qemu()) {
+		// Enable dynamic bar sizing for hbm
+		dynamic_hbm_sizing = 1;
+	} else if (narch_is_emu()) {
 		// Temporarily disable resets on emulation until support is ready
 		extern int no_reset;
 		no_reset = 1;

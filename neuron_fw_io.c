@@ -8,9 +8,8 @@
  * another queue. The messages exchanged in this queues are struct fw_io_request and struct fw_io_response.
  * Sequence number and CRC are used to make sure the the communication is reliable.
  *
- * The hardware supports two requests(commands):
- * 1. Read Register - To read register, software must use FWIO.
- * 2. Post Metric - Write statistics to CloudWatch.
+ * Post Metric (write statistics to CloudWatch) is the only request still sent this way. Newer
+ * commands go through misc ram instead, see fw_io_execute_request_new().
  */
 
 #define pr_fmt(fmt) "%s:%s: " fmt, KBUILD_MODNAME, __func__
@@ -29,7 +28,6 @@
 #include "neuron_dhal.h"
 
 #ifdef CONFIG_FAULT_INJECTION
-DECLARE_FAULT_ATTR(neuron_fail_fwio_read);
 DECLARE_FAULT_ATTR(neuron_fail_fwio_post_metric);
 #endif
 
@@ -62,7 +60,8 @@ int fw_io_misc_ram_reg_read(void *bar0, u64 offset, u32 *val, bool log_error)
 	}
 	void *addr = bar0 + ndhal->ndhal_address_map.bar0_misc_ram_offset + offset;
 	int ret = ndhal->ndhal_fw_io.fw_io_read_csr_array(&addr, val, 1, true);
-	if (ret || *val == 0xdeadbeef) {
+	// 0xdeadbeef: misc ram unreadable. All ones: read error response (e.g. AXI SLVERR)
+	if (ret || *val == 0xdeadbeef || *val == 0xffffffff) {
 		if (log_error) {
 			pr_err("failed to read misc ram reg at offset 0x%llx\n", offset);
 		}
@@ -119,8 +118,6 @@ int fw_io_serial_number_read(void *bar0, uint64_t *serial_number)
 
 int fw_io_device_power_read(void *bar0, u32 *power, unsigned die)
 {
-	int ret;
-
 	if (die >= ndhal->ndhal_address_map.dice_per_device) {
 		pr_err("die %u is out of range\n", die);
 		return -EINVAL;
@@ -128,13 +125,8 @@ int fw_io_device_power_read(void *bar0, u32 *power, unsigned die)
 
     // Read power utilization from MiscRAM.  The power utilization for each die are set up in contiguous 32 bit
     // miscram registers, so we can treat it like an array of uint32s for our purposes.
-	void *addr = bar0 + ndhal->ndhal_address_map.bar0_misc_ram_offset + FW_IO_REG_POWER_UTIL_D0_OFFSET + 4*die;
-	ret = ndhal->ndhal_fw_io.fw_io_read_csr_array(&addr, power, 1, true);
-	if (ret) {
-		pr_err("failed to get device power from the device, ret = %d\n", ret);
-	}
-
-	return ret;
+    // The caller logs, rate limited.
+	return fw_io_misc_ram_reg_read(bar0, FW_IO_REG_POWER_UTIL_D0_OFFSET + 4 * die, power, false);
 }
 
 int fw_io_api_version_read(void * bar0, u32 *version)
@@ -233,13 +225,7 @@ int fw_io_instance_partition_sz_read(void *bar0, int *instance_sz, int *partitio
 int fw_io_device_id_read(void *bar0, u32 *device_id)
 {
 	void * addr = bar0 + ndhal->ndhal_address_map.bar0_misc_ram_offset + FW_IO_REG_DEVICE_ID_OFFSET;
-	return ndhal->ndhal_fw_io.fw_io_read_csr_array( &addr, device_id, 1, false);
-}
-
-void fw_io_device_id_write(void *bar0, u32 device_id)
-{
-	void * addr = bar0 + ndhal->ndhal_address_map.bar0_misc_ram_offset + FW_IO_REG_DEVICE_ID_OFFSET;
-	reg_write32(addr, device_id);
+	return fw_io_read_csr_array_direct(&addr, device_id, 1, false);
 }
 
 /** Set base address of request and response queues.
@@ -322,11 +308,12 @@ static const u32 fw_io_cmd_timeout_tbl[FW_IO_CMD_MAX] = {
 	(1000 * 1000 * 1),   // cmd 1 (FW_IO_CMD_READ)
 	(1000 * 1000 * 1),   // cmd 2 (FW_IO_CMD_POST_TO_CW)
 	(1000 * 1000 * 90),  // cmd 3 (FW_IO_CMD_SET_POWER_PROFILE)
-	(1000 * 1000 * 10),   // cmd 4 (FW_IO_CMD_GET_DATA)
+	(1000 * 1000 * 15),   // cmd 4 (FW_IO_CMD_GET_DATA)
 	(1000 * 1000 * 60),   // cmd 5 (FW_IO_CMD_SET_FEATURE)
 	0,   // cmd 6 (currently unimplemented in Driver)
 	(1000 * 1000 * 20),   // cmd 7 (FW_IO_CMD_SET_PCIE_PROFILE)
-	(1000 * 1000 * 20),  // cmd 8 (FW_IO_CMD_SET_MAX_VERSION) - the ack has no spec'd latency bound: measured ~5s at load and ~10s after a device reset
+	(1000 * 1000 * 20),  // cmd 8 (FW_IO_CMD_SET_MAX_VERSION)
+	(1000 * 1000 * 20),   // cmd 9 (FW_IO_CMD_SET_HOST_IATU_REGIONS)
 };
 
 static const u32 fw_io_cmd_retry_tbl[FW_IO_CMD_MAX] = {
@@ -339,6 +326,7 @@ static const u32 fw_io_cmd_retry_tbl[FW_IO_CMD_MAX] = {
 	0,   // cmd 6 (currently unimplemented in Driver)
 	3,   // cmd 7 (FW_IO_CMD_SET_PCIE_PROFILE)
 	1,   // cmd 8 (FW_IO_CMD_SET_MAX_VERSION)
+	3,   // cmd 9 (FW_IO_CMD_SET_HOST_IATU_REGIONS)
 };
 
 static u32 crc32c(const u8 *hdr, const u8 *data, size_t len) 
@@ -439,16 +427,13 @@ done:
 	return ret;
 }
 
-int fw_io_execute_request_new(struct fw_io_ctx *ctx, u8 command_id, const u8 *req, u32 req_size,
-			      u8 *resp, u32 resp_size, u32 *fw_error_code)
+int fw_io_execute_request_new(struct fw_io_ctx *ctx, u8 command_id, const u8 *req, u32 req_size, u8 *resp, u32 resp_size)
 {
 	int ret;
 	int i, j;
 	union fw_io_request_hdr req_header;
 
 	u32 api_version_num = 0;
-
-	*fw_error_code = FW_IO_SUCCESS;
 
 	ret = fw_io_api_version_read(ctx->bar0, &api_version_num);
 
@@ -517,8 +502,6 @@ int fw_io_execute_request_new(struct fw_io_ctx *ctx, u8 command_id, const u8 *re
 			continue;
 		}
 
-		*fw_error_code = resp_header.hdr.error_code;
-
 		if (resp_header.hdr.error_code == FW_IO_SUCCESS) {
 			u32 data_size = resp_header.hdr.size - sizeof(resp_header);
 			if (data_size > 0 && resp != NULL) {
@@ -540,98 +523,22 @@ int fw_io_execute_request_new(struct fw_io_ctx *ctx, u8 command_id, const u8 *re
 
 		ret = -EIO;
 		if (resp_header.hdr.error_code == FW_IO_UNKNOWN_COMMAND) {
-			// expected while probing firmware that predates a command
-			// (e.g. SET_MAX_VERSION) - informational, not an error
-			if (command_id == FW_IO_CMD_SET_MAX_VERSION) {
-				pr_info_once("cmd: %u not supported by firmware\n", command_id);
-			} else {
-				ctx->fw_io_err_count++;
-				pr_err_ratelimited("seq: %u, cmd: %u failed %u\n", ctx->next_seq_num, command_id, resp_header.hdr.error_code);
-			}
+			// firmware predates the command, not an IO error
+			ret = -ENOTSUPP;
 			break;
 		}
 		ctx->fw_io_err_count++;
-		pr_err("seq: %u, cmd: %u failed %u\n", ctx->next_seq_num, command_id, resp_header.hdr.error_code);
+		pr_err_ratelimited("seq: %u, cmd: %u failed %u\n", ctx->next_seq_num, command_id, resp_header.hdr.error_code);
 	}
 
 	mutex_unlock(&ctx->lock);
 	return ret;
 }
 
-int fw_io_set_max_version(struct fw_io_ctx *ctx, u32 max_misc_ram_version)
-{
-	u32 fw_err;
-	int ret;
-
-	ret = fw_io_execute_request_new(ctx, FW_IO_CMD_SET_MAX_VERSION,
-					(const u8 *)&max_misc_ram_version,
-					sizeof(max_misc_ram_version), NULL, 0, &fw_err);
-	if (ret && fw_err == FW_IO_UNKNOWN_COMMAND)
-		return -ENOTSUPP;
-	return ret;
-}
-
-/*
- * CRC32C (Castagnoli / iSCSI polynomial, init and final xor 0xffffffff) - the
- * same convention the fw_io command channel uses.  The firmware HBM layout
- * reader (neuron_fw_layout.c) assumes firmware computes header_crc32 the same
- * way; the golden vectors both sides must match live in KaenaDriverTest
- * (test_fw_layout.cc).
- */
+/* CRC32C, as used by the fw_io command channel and the HBM layout header */
 u32 fw_io_calc_crc32(const u8 *data, u32 len)
 {
 	return crc32c(NULL, data, len);
-}
-
-/** Read the list of addresses given in the address list and returns it's values in the value list
- *
- * @param ctx[in]	- FWIO context
- * @param addr_in[in]	- List of registers to read
- * @param values[out]	- Buffer to store results.
- * @param num_req[in]	- Total number of registers in the addr_in
- *
- * @return 0 on success 1 on error
- */
-int fw_io_read(struct fw_io_ctx *ctx, u64 addr_in[], u32 val_out[], u32 num_req)
-{
-#ifdef CONFIG_FAULT_INJECTION
-	if (should_fail(&neuron_fail_fwio_read, 1))
-		return -ETIMEDOUT;
-#endif
-	return ndhal->ndhal_fw_io.fw_io_execute_request(ctx, FW_IO_CMD_READ, (u8 *)addr_in, sizeof(u64) * num_req,
-			     	(u8 *)val_out, sizeof(u32) * num_req);
-}
-
-/** Handle offset to device physical address mapping.
- *   1. All hardware reads must go through FWIO.
- *   2. FWIO understands only device physical addresses.
- *   3. Driver code uses BAR+offset address.
- * To map, device address to BAR address, each the BAR is mapped to a region.
- */
-struct fwio_read_region {
-	struct fw_io_ctx *ctx; // FWIO context associated with this device.
-	void __iomem *region_ptr_start; // BAR address
-	void __iomem *region_ptr_end;
-	u64 device_physical_address; // device address mapping this region.
-};
-
-#define MAX_REGIONS MAX_NEURON_DEVICE_COUNT * 2 // bar0 and bar2 for every device
-static struct fwio_read_region fwio_read_regions[MAX_REGIONS] = { { 0 } };
-
-int fw_io_register_read_region(struct fw_io_ctx *ctx, void __iomem *region_ptr,
-				      u64 region_size, u64 device_physical_address)
-{
-	int i;
-	for (i = 0; i < MAX_REGIONS; i++) {
-		if (fwio_read_regions[i].ctx == NULL) { // free
-			fwio_read_regions[i].ctx = ctx;
-			fwio_read_regions[i].region_ptr_start = region_ptr;
-			fwio_read_regions[i].region_ptr_end = region_ptr + region_size;
-			fwio_read_regions[i].device_physical_address = device_physical_address;
-			return 0;
-		}
-	}
-	return -1;
 }
 
 int fw_io_read_csr_array_direct(void **addrs, u32 *values, u32 num_csrs, bool operational)
@@ -660,42 +567,6 @@ int fw_io_read_csr_array_direct(void **addrs, u32 *values, u32 num_csrs, bool op
 			msleep(1);
 		} while (ktime_to_us(ktime_sub(ktime_get(), start_time)) < FW_IO_RD_TIMEOUT);
 	}
-	return -1;
-}
-
-int fw_io_read_csr_array_readless(void **ptrs, u32 *values, u32 num_csrs)
-{
-	int i, j;
-
-	// Virtual platforms don't model the readless-read mechanism, so they have to
-	// use plain MMIO instead. Keeping that here rather than in each arch's
-	// fw_io_read_csr_array() means a caller cannot pick the readless path on a
-	// platform that has no way to service it.
-	if (narch_is_qemu() || narch_is_emu())
-		return fw_io_read_csr_array_direct(ptrs, values, num_csrs, true);
-
-	for (i = 0; i < MAX_REGIONS; i++) {
-		void *start, *end;
-		if (fwio_read_regions[i].ctx == NULL) {
-			pr_err("No region found for address %px\n", ptrs[0]);
-			break;
-		}
-		start = (void *)fwio_read_regions[i].region_ptr_start;
-		end = (void *)(fwio_read_regions[i].region_ptr_end - sizeof(u32));
-		if (ptrs[0] >= start && ptrs[0] <= end) {
-			u64 addrs[FW_IO_MAX_READLESS_READ_REGISTER_COUNT];
-			u64 off;
-			for (j = 0; j < num_csrs; j++) {
-				// CSRs must be in the same readless region
-				if (j > 0 && (ptrs[j] < start || ptrs[j] > end))
-					return -1;
-				off = ptrs[j] - start;
-				addrs[j] = fwio_read_regions[i].device_physical_address + off;
-			}
-			return fw_io_read(fwio_read_regions[i].ctx, addrs, values, num_csrs);
-		}
-	}
-
 	return -1;
 }
 
@@ -774,18 +645,10 @@ int fw_io_post_metric(struct fw_io_ctx *ctx, u8 *data, u32 size)
 
 int fw_io_post_metric_new(struct fw_io_ctx *ctx, u8 *data, u32 size)
 {
-    u32 fw_err;
-
     if (size > FW_IO_REG_METRIC_BUF_SZ) {
         return -E2BIG;
     }
-    return fw_io_execute_request_new(ctx, FW_IO_CMD_POST_TO_CW, data, size, NULL, 0, &fw_err);
-}
-
-int fw_io_read_counters(struct fw_io_ctx *ctx, uint64_t addr_in[], uint32_t val_out[],
-			uint32_t num_counters)
-{
-	return fw_io_read(ctx, addr_in, val_out, num_counters);
+    return fw_io_execute_request_new(ctx, FW_IO_CMD_POST_TO_CW, data, size, NULL, 0);
 }
 
 u64 fw_io_get_err_count(struct fw_io_ctx *ctx)
@@ -799,42 +662,46 @@ u64 fw_io_get_err_count(struct fw_io_ctx *ctx)
 // Max size available for each message.
 #define FW_IO_MAX_SIZE 0xffff
 
-struct fw_io_ctx *fw_io_setup(void __iomem *bar0, u64 bar0_size,
-			      void __iomem *bar2, u64 bar2_size)
+struct fw_io_ctx *fw_io_setup(struct neuron_device *nd)
 {
+	int ret;
 	struct fw_io_ctx *ctx = (struct fw_io_ctx *)kzalloc(sizeof(struct fw_io_ctx), GFP_KERNEL);
 	if (ctx == NULL) {
 		pr_err("memory allocation failed\n");
 		return NULL;
 	}
 	ctx->fw_io_err_count = 0;
-	ctx->bar0 = bar0;
+	ctx->bar0 = nd->npdev.bar0;
 	ctx->next_seq_num = 1;
 	mutex_init(&ctx->lock);
 
 	ctx->request_response_size = FW_IO_MAX_SIZE;
-	ctx->request = kmalloc(FW_IO_MAX_SIZE, GFP_ATOMIC);
-	if (ctx->request == NULL) {
-		pr_err("memory allocation failed\n");
+
+	ret = mc_alloc_align(nd, MC_LIFESPAN_DEVICE, FW_IO_MAX_SIZE, 0, MEM_LOC_HOST, 0, 0,
+			     NEURON_MEMALLOC_TYPE_NCDEV_HOST, &ctx->request_mc);
+	if (ret) {
+		pr_err("fw_io request buffer allocation failed\n");
 		goto error;
 	}
+	ctx->request = (struct fw_io_request *)ctx->request_mc->va;
+	ctx->request_addr = ctx->request_mc->pa;
 
-	ctx->request_addr = virt_to_phys(ctx->request);
-	ctx->request_addr |= ndhal->ndhal_address_map.pci_host_base;
-
-	ctx->response = kmalloc(FW_IO_MAX_SIZE, GFP_ATOMIC);
-	if (ctx->response == NULL) {
-		pr_err("memory allocation failed\n");
+	ret = mc_alloc_align(nd, MC_LIFESPAN_DEVICE, FW_IO_MAX_SIZE, 0, MEM_LOC_HOST, 0, 0,
+			     NEURON_MEMALLOC_TYPE_NCDEV_HOST, &ctx->response_mc);
+	if (ret) {
+		pr_err("fw_io response buffer allocation failed\n");
 		goto error;
 	}
+	ctx->response = (struct fw_io_response *)ctx->response_mc->va;
+	ctx->response_addr = ctx->response_mc->pa;
 
-	ctx->response_addr = virt_to_phys(ctx->response);
-	ctx->response_addr |= ndhal->ndhal_address_map.pci_host_base;
-
-	if (ndhal->ndhal_fw_io.fw_io_register_readless_read_region(ctx, bar0, bar0_size, bar2, bar2_size)) {
-		pr_err("failed to register readless read region\n");
-		goto error;
-	}
+	// Firmware handles a doorbell as a legacy request when reg_123 holds no reset, including a
+	// reset doorbell it handles after reg_123 is cleared, and reads the queue addresses at that
+	// point. Legacy requests set them only before each attempt, so until the first one they still
+	// hold whatever the previous driver instance left, often its freed buffers. Point them at our
+	// buffers before the probe reset rings the doorbell. The request buffer is zeroed, so firmware
+	// rejects it and writes no response.
+	fw_io_init(ctx->bar0, ctx->request_addr, ctx->response_addr);
 
 	return ctx;
 
@@ -848,15 +715,18 @@ void fw_io_destroy(struct fw_io_ctx *ctx)
 	if (ctx == NULL)
 		return;
 
-	if (ctx->request) {
-		kfree(ctx->request);
-		ctx->request = NULL;
-	}
+	// Clear the queue addresses before freeing the buffers, so a doorbell firmware handles later
+	// can't DMA a response into memory the kernel has handed to someone else. Firmware rejects a
+	// 0 address, or with a 0 response address reads a 0 request header from misc-ram, and writes
+	// nothing.
+	fw_io_init(ctx->bar0, 0, 0);
 
-	if (ctx->response) {
-		kfree(ctx->response);
-		ctx->response = NULL;
-	}
+	if (ctx->request_mc)
+		mc_free(&ctx->request_mc);
+	if (ctx->response_mc)
+		mc_free(&ctx->response_mc);
+	ctx->request = NULL;
+	ctx->response = NULL;
 
 	kfree(ctx);
 }
@@ -901,7 +771,6 @@ void fw_io_get_total_ecc_err_counts(void *bar0, uint32_t *unrepairable_ecc_count
 int fw_io_set_power_profile(struct fw_io_ctx *ctx, uint32_t profile)
 {
 	union fw_io_req_perfprofile_data data = {0};
-	u32 fw_err;
 	data.rec.profile = (uint8_t)profile;
 	data.rec.voltage_margin = 0;
 	data.rec.frequency_index = 0;
@@ -911,14 +780,13 @@ int fw_io_set_power_profile(struct fw_io_ctx *ctx, uint32_t profile)
 		return -EINVAL;
 	}
 
-	return fw_io_execute_request_new(ctx, FW_IO_CMD_SET_POWER_PROFILE, (u8 *)&data, sizeof(data), NULL, 0, &fw_err);
+	return fw_io_execute_request_new(ctx, FW_IO_CMD_SET_POWER_PROFILE, (u8 *)&data, sizeof(data), NULL, 0);
 }
 
 int fw_io_get_performance_profile(struct fw_io_ctx *ctx, uint32_t *profile)
 {
 	struct fw_io_get_data_request req = {0};
 	struct fw_io_get_perfprofile_response resp = {0};
-	u32 fw_err;
 	int ret;
 	if (!ctx || !profile) {
 		return -EINVAL;
@@ -926,7 +794,7 @@ int fw_io_get_performance_profile(struct fw_io_ctx *ctx, uint32_t *profile)
 
 	req.type = FW_IO_GET_DATA_PERF_PROFILE;
 
-	ret = fw_io_execute_request_new(ctx, FW_IO_CMD_GET_DATA, (u8 *)&req, sizeof(req.type), (u8 *)&resp, sizeof(resp), &fw_err);
+	ret = fw_io_execute_request_new(ctx, FW_IO_CMD_GET_DATA, (u8 *)&req, sizeof(req.type), (u8 *)&resp, sizeof(resp));
 	if (ret == 0) {
 		*profile = (uint32_t)resp.profile;
 	} else {
@@ -948,7 +816,6 @@ int fw_io_enable_throttling_notifications(struct fw_io_ctx *ctx, bool enable)
 	 * This will avoid wiping out other enabled features when disabling one feature
 	 */
 	u8 features = 0;
-	u32 fw_err;
 
 	if (!ctx) {
 		return -EINVAL;
@@ -958,14 +825,13 @@ int fw_io_enable_throttling_notifications(struct fw_io_ctx *ctx, bool enable)
 		features = FW_IO_FEATURE_THROTTLING_NOTIFICATIONS;
 	}
 
-	return fw_io_execute_request_new(ctx, FW_IO_CMD_SET_FEATURE, &features, sizeof(features), NULL, 0, &fw_err);
+	return fw_io_execute_request_new(ctx, FW_IO_CMD_SET_FEATURE, &features, sizeof(features), NULL, 0);
 }
 
 int fw_io_get_available_profiles(struct fw_io_ctx *ctx, u16 feature, u8 *num_profiles, u8 bitmap[32])
 {
 	struct fw_io_get_data_request req = {0};
 	struct fw_io_get_available_profiles_response response;
-	u32 fw_err;
 	int ret;
 	if (!ctx) {
 		return -EINVAL;
@@ -974,7 +840,7 @@ int fw_io_get_available_profiles(struct fw_io_ctx *ctx, u16 feature, u8 *num_pro
 	req.type = FW_IO_GET_DATA_AVAILABLE_PROFILES;
 	req.available_profiles.operation = feature;
 
-	ret = fw_io_execute_request_new(ctx, FW_IO_CMD_GET_DATA, (u8*)&req, sizeof(req.type) + sizeof(req.available_profiles), (u8*)&response, sizeof(response), &fw_err);
+	ret = fw_io_execute_request_new(ctx, FW_IO_CMD_GET_DATA, (u8*)&req, sizeof(req.type) + sizeof(req.available_profiles), (u8*)&response, sizeof(response));
 	if (ret) {
 		return ret;
 	}
@@ -988,7 +854,6 @@ int fw_io_get_bar_info(struct fw_io_ctx *ctx, u8 query_type, struct fw_io_bar_en
 {
 	struct fw_io_get_data_request req = {0};
 	struct fw_io_bar_entry_response resp[NEURON_MAX_SWITCH_BARS] = {0};
-	u32 fw_err;
 	int ret = 0;
 	int i = 0;
 
@@ -999,7 +864,7 @@ int fw_io_get_bar_info(struct fw_io_ctx *ctx, u8 query_type, struct fw_io_bar_en
 	req.type = FW_IO_GET_DATA_BAR_INFO;
 	req.bar_info.query_type = query_type;
 
-	ret = fw_io_execute_request_new(ctx, FW_IO_CMD_GET_DATA, (u8 *)&req, sizeof(req.type) + sizeof(req.bar_info), (u8 *)resp, sizeof(resp), &fw_err);
+	ret = fw_io_execute_request_new(ctx, FW_IO_CMD_GET_DATA, (u8 *)&req, sizeof(req.type) + sizeof(req.bar_info), (u8 *)resp, sizeof(resp));
 	if (ret) {
 		return ret;
 	}
@@ -1018,20 +883,17 @@ int fw_io_get_bar_info(struct fw_io_ctx *ctx, u8 query_type, struct fw_io_bar_en
 
 int fw_io_set_pcie_profile(struct fw_io_ctx *ctx, uint8_t profile)
 {
-	u32 fw_err;
-
 	if (!ctx) {
 		return -EINVAL;
 	}
 
-	return fw_io_execute_request_new(ctx, FW_IO_CMD_SET_PCIE_PROFILE, &profile, sizeof(profile), NULL, 0, &fw_err);
+	return fw_io_execute_request_new(ctx, FW_IO_CMD_SET_PCIE_PROFILE, &profile, sizeof(profile), NULL, 0);
 }
 
 int fw_io_get_pcie_profile(struct fw_io_ctx *ctx, uint8_t *profile)
 {
 	struct fw_io_get_data_request req = {0};
 	uint8_t pcie_profile;
-	u32 fw_err;
 	int ret;
 	if (!ctx || !profile) {
 		return -EINVAL;
@@ -1039,7 +901,7 @@ int fw_io_get_pcie_profile(struct fw_io_ctx *ctx, uint8_t *profile)
 
 	req.type = FW_IO_GET_DATA_PCIE_PROFILE;
 
-	ret = fw_io_execute_request_new(ctx, FW_IO_CMD_GET_DATA, (u8 *)&req, sizeof(req.type), &pcie_profile, sizeof(pcie_profile), &fw_err);
+	ret = fw_io_execute_request_new(ctx, FW_IO_CMD_GET_DATA, (u8 *)&req, sizeof(req.type), &pcie_profile, sizeof(pcie_profile));
 	if (ret == 0) {
 		*profile = pcie_profile;
 	} else {
@@ -1048,3 +910,124 @@ int fw_io_get_pcie_profile(struct fw_io_ctx *ctx, uint8_t *profile)
 
 	return ret;
 }
+
+bool fw_io_misc_ram_feature_supported(struct neuron_device *nd, enum misc_ram_feature feature)
+{
+	u32 min_ver = ndhal->ndhal_fw_io.feature_min_misc_ram_ver[feature];
+	u32 fw_ver = nd->fw_misc_ram_version; // 0 until read. Unknown isn't unsupported, readers see no data yet
+
+	// the driver never reports its version on qemu/emu, see fw_io_report_misc_ram_version()
+	if (narch_is_qemu() || narch_is_emu())
+		return false;
+	return min_ver != 0 && ndhal->ndhal_fw_io.max_misc_ram_version >= min_ver && (fw_ver == 0 || fw_ver >= min_ver);
+}
+
+// the lowest feature version, 0 if the platform has none
+static u32 fw_io_min_feature_misc_ram_version(void)
+{
+	u32 min_ver = 0;
+	int feature;
+
+	for (feature = 0; feature < MISC_RAM_FEATURE_COUNT; feature++) {
+		u32 ver = ndhal->ndhal_fw_io.feature_min_misc_ram_ver[feature];
+
+		if (ver != 0 && (min_ver == 0 || ver < min_ver))
+			min_ver = ver;
+	}
+	return min_ver;
+}
+
+void fw_io_report_misc_ram_version(struct neuron_device *nd)
+{
+	u32 driver_ver = ndhal->ndhal_fw_io.max_misc_ram_version;
+	u32 min_ver = fw_io_min_feature_misc_ram_version();
+	u32 fw_ver, common_ver;
+	int ret;
+
+	// clear first. A reset landing mid-attempt re-arms it
+	nd->misc_ram_version_stale = false;
+	nd->misc_ram_version_acked = false;
+	nd->fw_misc_ram_version = 0;
+
+	// nothing to report on v2/unminted platforms, nothing behind the BARs on qemu/emu
+	if (driver_ver == 0 || min_ver == 0 || !nd->fw_io_ctx || narch_is_qemu() || narch_is_emu())
+		return;
+
+	ret = fw_io_misc_ram_reg_read(nd->npdev.bar0, FW_IO_REG_API_VERSION_OFFSET, &fw_ver, false);
+	if (ret) {
+		pr_warn("nd%d: firmware misc-ram version unreadable, not reporting the driver's version to firmware\n", nd->device_index);
+		return;
+	}
+	nd->fw_misc_ram_version = fw_ver;
+
+	// firmware this old has no feature to negotiate
+	if (fw_ver < min_ver) {
+		pr_info_once("firmware misc-ram version 0x%x predates the driver's features, keeping the legacy behavior\n", fw_ver);
+		return;
+	}
+	common_ver = min(driver_ver, fw_ver); // firmware rejects a version above its own
+
+	ret = fw_io_execute_request_new(nd->fw_io_ctx, FW_IO_CMD_SET_MAX_VERSION,
+					(const u8 *)&common_ver, sizeof(common_ver), NULL, 0);
+	if (ret == 0) {
+		nd->misc_ram_version_acked = true;
+		pr_info("nd%d: reported misc-ram version 0x%x to firmware (firmware 0x%x, driver 0x%x)\n",
+			nd->device_index, common_ver, fw_ver, driver_ver);
+	} else {
+		pr_warn("nd%d: reporting misc-ram version 0x%x to firmware failed (%d), firmware keeps the legacy behavior\n",
+			nd->device_index, common_ver, ret);
+	}
+}
+
+int fw_io_set_host_iatu_regions(struct fw_io_ctx *ctx, struct fw_io_iatu_entry *entries, uint8_t num_entries) {
+	if (!ctx || !entries || num_entries == 0) {
+		return -EINVAL;
+	}
+	if (num_entries > NEURON_IOCTL_MAX_IATU_ENTRIES) { // firmware programs at most this many entries
+		return -E2BIG;
+	}
+	// For each entry, addr and size should be 4 KB aligned
+	// It's already the PAGE_SIZE, so don't think we need to validate
+	// Firmware will round up (for size) / round down (for addr) to nearest multiple of 4 KB if not 4 KB aligned
+
+	return fw_io_execute_request_new(ctx, FW_IO_CMD_SET_HOST_IATU_REGIONS, (u8*)entries, num_entries * sizeof(struct fw_io_iatu_entry), NULL, 0);
+}
+
+int fw_io_get_num_host_iatu_regions(struct fw_io_ctx *ctx, uint8_t *num_regions)
+{
+	struct fw_io_get_data_request req = {0};
+	// start out of range so a response without a data byte isn't read as "no regions"
+	uint8_t count = U8_MAX;
+	u32 fw_ver;
+	int ret;
+
+	if (!ctx || !num_regions) {
+		return -EINVAL;
+	}
+
+	// older firmware fails the request rather than reporting it unknown
+	// avoid retries
+	ret = fw_io_misc_ram_reg_read(ctx->bar0, FW_IO_REG_API_VERSION_OFFSET, &fw_ver, false);
+	if (ret) {
+		return ret;
+	}
+	if (fw_ver < ndhal->ndhal_fw_io.get_num_host_iatu_regions_min_api_version) {
+		return -ENOTSUPP;
+	}
+
+	req.type = FW_IO_GET_DATA_NUM_HOST_IATU_REGIONS;
+
+	ret = fw_io_execute_request_new(ctx, FW_IO_CMD_GET_DATA, (u8 *)&req, sizeof(req.type), &count, sizeof(count));
+	if (ret) {
+		pr_err("failed to get number of host iATU regions, ret = %d\n", ret);
+		return ret;
+	}
+	if (count > NEURON_IOCTL_MAX_IATU_ENTRIES) { // firmware programs at most this many entries
+		pr_err("firmware reported %u host iATU regions, expected at most %u\n", count, NEURON_IOCTL_MAX_IATU_ENTRIES);
+		return -EPROTO;
+	}
+
+	*num_regions = count;
+	return 0;
+}
+

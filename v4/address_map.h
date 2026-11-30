@@ -7,6 +7,7 @@
 
 // Host memory access
 #define V4_PCIE_A0_BASE                        0x00400000000000ull
+#define V4_PCIE_A1_BASE                        0x00c00000000000ull
 
 // Neighbor memory access
 #define V4_PCIE_B0_0_BASE                      0x10000000000000ull

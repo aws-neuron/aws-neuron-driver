@@ -672,6 +672,13 @@ struct neuron_ioctl_h2t_dma_alloc_queues {
 	__u32 copy_default_queue;	// [out] return default h2t copy queue
 };
 
+// extension of v1 h2t dma alloc queues
+struct neuron_ioctl_h2t_dma_alloc_queues_v2 {
+	struct neuron_ioctl_h2t_dma_alloc_queues v1;
+	__s8 h2t_eng_idx;	// [in] h2t dma engine index for the copy queues, -1 = derive from nc_id
+	__u8 rsvd[3];		// [in] reserved, must be zero
+};
+
 struct neuron_ioctl_h2t_dma_free_queues {
 	__u16 sz;           // [in] structure size for versioning.
 	__u8 nc_id;			// [in] neuron core to free h2t queues for
@@ -762,6 +769,24 @@ struct neuron_ioctl_get_bar_info {
 struct neuron_ioctl_pcie_profile {
 	__u8 ctrl;		// [in] control 0 = set; 1 = get
 	__u8 profile;   // [in/out] pcie profile
+};
+
+// Firmware programs at most 8 host iATU regions. The driver always programs the
+// whole reserved host region as one entry, so the caller may supply at most 7.
+#define NEURON_IOCTL_MAX_IATU_ENTRIES 8
+
+struct neuron_ioctl_iatu_entry {
+	__u64 host_addr; // [in] host physical base of the region (rounded down to 4 KB by firmware)
+	__u64 size;      // [in] size of the region in bytes (rounded up to 4 KB by firmware)
+};
+
+struct neuron_ioctl_set_host_iatu_regions {
+	__u32 num_entries; // [in] number of caller-supplied entries in entries[] (0 to program only the reserved host region)
+	struct neuron_ioctl_iatu_entry entries[NEURON_IOCTL_MAX_IATU_ENTRIES - 1]; // [in] additional regions to program alongside the reserved host region (which occupies the remaining slot)
+};
+
+struct neuron_ioctl_get_num_host_iatu_regions {
+	__u32 num_regions; // [out] host iATU regions programmed in firmware, including the reserved host region (0 when secure mode is not active)
 };
 
 #define NEURON_IOCTL_BASE 'N'
@@ -864,7 +889,7 @@ struct neuron_ioctl_pcie_profile {
 
 #define NEURON_IOCTL_NOTIFICATIONS_QUEUE_INFO _IOR(NEURON_IOCTL_BASE, 58, struct neuron_ioctl_notifications_queue_info *)
 
-/** Gets the HW counters */
+/** Deprecated - Gets the HW counters */
 #define NEURON_IOCTL_READ_HW_COUNTERS _IOR(NEURON_IOCTL_BASE, 61, struct neuron_ioctl_read_hw_counters *)
 
 /** Neuron DS functionality */
@@ -967,6 +992,7 @@ struct neuron_ioctl_pcie_profile {
 #define NEURON_IOCTL_MEM_BUF_ZEROCOPY64 _IOWR(NEURON_IOCTL_BASE, 124, struct neuron_ioctl_mem_buf_copy64zc)
 
 #define NEURON_IOCTL_H2T_DMA_ALLOC_QUEUES _IOWR(NEURON_IOCTL_BASE, 125, struct neuron_ioctl_h2t_dma_alloc_queues)
+#define NEURON_IOCTL_H2T_DMA_ALLOC_QUEUES_V2 _IOWR(NEURON_IOCTL_BASE, 125, struct neuron_ioctl_h2t_dma_alloc_queues_v2)
 #define NEURON_IOCTL_H2T_DMA_FREE_QUEUES _IOWR(NEURON_IOCTL_BASE, 126, struct neuron_ioctl_h2t_dma_free_queues)
 
 #define NEURON_IOCTL_POWER_PROFILE _IOW(NEURON_IOCTL_BASE, 127, struct neuron_ioctl_power_profile)
@@ -1002,6 +1028,12 @@ struct neuron_ioctl_pcie_profile {
 #define NEURON_IOCTL_H2D_DESC_EXECUTE _IOWR(NEURON_IOCTL_BASE, 140, struct neuron_ioctl_h2d_desc_execute)
 
 #define NEURON_IOCTL_PCIE_PROFILE _IOWR(NEURON_IOCTL_BASE, 141, struct neuron_ioctl_pcie_profile)
+
+/** Program the host iATU regions via Pacific FWIO (reserved host region + caller-supplied entries) */
+#define NEURON_IOCTL_SET_HOST_IATU_REGIONS _IOW(NEURON_IOCTL_BASE, 142, struct neuron_ioctl_set_host_iatu_regions)
+
+/** Query firmware for the number of host iATU regions programmed. Fails if firmware can't report it (state unknown) */
+#define NEURON_IOCTL_GET_NUM_HOST_IATU_REGIONS _IOR(NEURON_IOCTL_BASE, 143, struct neuron_ioctl_get_num_host_iatu_regions)
 
 #endif
 

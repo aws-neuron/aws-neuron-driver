@@ -96,30 +96,18 @@ static void ndmar_ring_set_mem_chunk(struct ndma_eng *eng, u32 qid, struct mem_c
 	case NEURON_DMA_QUEUE_TYPE_TX:
 		ring->tx_mc = mc;
 		ring->tx.ptr = mc->va;
-		if (mc->mem_location == MEM_LOC_HOST) {
-			ring->tx.addr = virt_to_phys(ring->tx.ptr) | ndhal->ndhal_address_map.pci_host_base;
-		} else {
-			ring->tx.addr = mc->pa;
-		}
+		ring->tx.addr = mc->pa;
 		break;
 	case NEURON_DMA_QUEUE_TYPE_RX:
 		ring->rx_mc = mc;
 		ring->rx.ptr = mc->va;
-		if (mc->mem_location == MEM_LOC_HOST) {
-			ring->rx.addr = virt_to_phys(ring->rx.ptr) | ndhal->ndhal_address_map.pci_host_base;
-		} else {
-			ring->rx.addr = mc->pa;
-		}
+		ring->rx.addr = mc->pa;
 		break;
 	case NEURON_DMA_QUEUE_TYPE_COMPLETION:
 		ring->has_compl = true;
 		ring->rxc_mc = mc;
 		ring->rxc.ptr = mc->va;
-		if (mc->mem_location == MEM_LOC_HOST) {
-			ring->rxc.addr = virt_to_phys(ring->rxc.ptr) | ndhal->ndhal_address_map.pci_host_base;
-		} else {
-			ring->rxc.addr = mc->pa;
-		}
+		ring->rxc.addr = mc->pa;
 		break;
 	default:
 		break;
@@ -329,14 +317,13 @@ int ndmar_queue_release(struct neuron_device *nd, u32 eng_id, u32 qid)
 	return 0;
 }
 
-static int ndmar_h2t_ring_alloc(struct neuron_device *nd, int nc_id, int qid)
+static int ndmar_h2t_ring_alloc(struct neuron_device *nd, int nc_id, int eng_id, int qid)
 {
 	int ret = 0;
 	struct mem_chunk *rx_mc = NULL, *tx_mc = NULL, *h2t_completion_mc = NULL;
 	struct ndma_queue *queue;
 	struct ndma_ring *ring;
 
-	const int eng_id = ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, nc_id);
 	const int ndesc = DMA_H2T_DESC_COUNT;
 	const u32 ring_size = ndmar_ring_get_desc_count(ndesc) * sizeof(union udma_desc);
 
@@ -378,8 +365,6 @@ static int ndmar_h2t_ring_alloc(struct neuron_device *nd, int nc_id, int qid)
 	}
 
 	ring->h2t_completion_mc = h2t_completion_mc;
-	ring->h2t_completion.ptr = h2t_completion_mc->va;
-	ring->h2t_completion.addr = virt_to_phys(ring->h2t_completion.ptr) | ndhal->ndhal_address_map.pci_host_base;
 
 	ret = ndma_h2d_compl_queue_init(nd, &ring->dma_compl_queue);
 	if (ret) {
@@ -449,6 +434,52 @@ static bool ndmar_h2t_ring_claim(struct neuron_device *nd, u32 eng_id, struct nd
 	return claimed;
 }
 
+/* ndmar_resolve_h2t_eng_id()
+ *
+ *    Map a caller supplied h2t engine index to the DMA engine id that carries nc_id's h2t traffic.
+ *    -1 selects the engine nc_id uses by default.  Any other index must be supported by the arch
+ *    and name a top level engine the driver has set up for h2t.  Never returns -EINVAL: callers
+ *    read that from h2t queue allocation as "the driver can't allocate h2t queues".
+ */
+int ndmar_resolve_h2t_eng_id(struct neuron_device *nd, int nc_id, int h2t_eng_idx)
+{
+	int eng_id;
+
+	if (h2t_eng_idx == NEURON_DMA_H2T_ENG_IDX_DEFAULT)
+		return ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, nc_id);
+
+	if (h2t_eng_idx < 0)
+		return -E2BIG;
+
+	if (ndhal->ndhal_ndmar.ndmar_h2t_eng_idx_to_id == NULL)
+		return -EOPNOTSUPP;
+
+	eng_id = ndhal->ndhal_ndmar.ndmar_h2t_eng_idx_to_id(h2t_eng_idx);
+	if (eng_id < 0)
+		return -E2BIG;
+
+	// the engine's default rings are what mark it as set up for h2t and reserve its default queues
+	if (!nd->ndma_engine[eng_id].used_for_h2t)
+		return -E2BIG;
+
+	return eng_id;
+}
+
+/* ndmar_h2t_queue_eng_id()
+ *
+ *    DMA engine of nc_id's h2t queue qid: the engine the queue was allocated on, or nc_id's default engine
+ *    for its default queue and for qids it hasn't allocated.  qids are unique per nc across engines, so
+ *    (nc_id, qid) names one ring.
+ */
+int ndmar_h2t_queue_eng_id(struct neuron_device *nd, int nc_id, int qid)
+{
+	s16 eng_id = -1;
+
+	if (nc_id >= 0 && nc_id < MAX_NC_PER_DEVICE && qid >= 0 && qid < DMA_MAX_Q_MAX)
+		eng_id = READ_ONCE(nd->h2t_queue_eng_id[nc_id][qid]);
+	return (eng_id >= 0) ? eng_id : ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, nc_id);
+}
+
 /* ndmar_h2t_ring_request()
  *
  *    Ask the driver to dynamically allocate an h2t ring.
@@ -458,10 +489,10 @@ static bool ndmar_h2t_ring_claim(struct neuron_device *nd, u32 eng_id, struct nd
  *      prior to any rings allocated for a model.  So basically we only track h2t ring allocations in the
  *      driver.
  */
-int ndmar_h2t_ring_request(struct neuron_device *nd, int nc_id, bool h2t, int *rqid)
+int ndmar_h2t_ring_request(struct neuron_device *nd, int nc_id, int eng_id, bool h2t, int *rqid)
 {
 	int ret = -EBUSY; // default if no free queue found
-	const int eng_id = ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, nc_id);
+	const bool other_eng = (eng_id != ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, nc_id));
 	struct ndma_eng *eng;
 	struct ndma_queue *queue;
 	struct ndma_ring *ring;
@@ -471,8 +502,19 @@ int ndmar_h2t_ring_request(struct neuron_device *nd, int nc_id, bool h2t, int *r
 	if (eng == NULL)
 		return -ENOENT;
 
+	// an h2t engine is only reset together with the cores it's the default engine of, and their own
+	// requests can't race their reset, so only a request for another nc's engine has to wait one out
+	if (other_eng && mutex_lock_killable(&nd->h2t_reset_lock))
+		return -EINTR;
+	if (mutex_lock_killable(&nd->h2t_queue_lock)) {
+		ret = -EINTR;
+		goto unlock_reset;
+	}
 	for (qid = 0; qid < ndhal->ndhal_udma.num_queues; qid++) {
 		if (ndhal->ndhal_ndmar.ndmar_is_h2t_def_q(nd, eng_id, qid))
+			continue;
+		// keep qids unique per nc: skip ones it already holds on another engine
+		if (nd->h2t_queue_eng_id[nc_id][qid] >= 0)
 			continue;
 		queue = ndmar_get_queue(eng, qid);
 		ring = ndmar_get_ring(queue);
@@ -485,7 +527,7 @@ int ndmar_h2t_ring_request(struct neuron_device *nd, int nc_id, bool h2t, int *r
 			// where the DMA resources are cleaned up.
 			if (h2t) {
 				// queue is used for driver memcopy
-				ret = ndmar_h2t_ring_alloc(nd, nc_id, qid);
+				ret = ndmar_h2t_ring_alloc(nd, nc_id, eng_id, qid);
 				if (ret) {
 					pr_err("nd%d:nc%d H2T ring allocation for qid:%d failed - %d\n", nd->device_index, nc_id, qid, ret);
 					ring->h2t_allocated = false;
@@ -505,18 +547,23 @@ int ndmar_h2t_ring_request(struct neuron_device *nd, int nc_id, bool h2t, int *r
 				ret = 0;
 			}
 			*rqid = qid;
+			WRITE_ONCE(nd->h2t_queue_eng_id[nc_id][qid], eng_id);
 			break;
 		}
 	}
 
 done:
+	mutex_unlock(&nd->h2t_queue_lock);
+unlock_reset:
+	if (other_eng)
+		mutex_unlock(&nd->h2t_reset_lock);
 	return ret;
 }
 
 int ndmar_h2t_ring_release(struct neuron_device *nd, int nc_id, int qid)
 {
 	int ret = 0;
-	const int eng_id = ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, nc_id);
+	int eng_id;
 	struct ndma_eng *eng;
 	struct ndma_queue *queue;
 	struct ndma_ring *ring;
@@ -525,13 +572,16 @@ int ndmar_h2t_ring_release(struct neuron_device *nd, int nc_id, int qid)
 		return -EINVAL;
 	}
 
+	mutex_lock(&nd->h2t_queue_lock);
+	eng_id = ndmar_h2t_queue_eng_id(nd, nc_id, qid);
 	if (ndhal->ndhal_ndmar.ndmar_is_h2t_def_q(nd, eng_id, qid)) {
-		return 0;
+		goto unlock;
 	}
 
 	eng = ndmar_acquire_engine(nd, eng_id);
 	if (eng == NULL) {
-		return -EINVAL;
+		ret = -EINVAL;
+		goto unlock;
 	}
 
 	queue = ndmar_get_queue(eng, qid);
@@ -549,9 +599,12 @@ int ndmar_h2t_ring_release(struct neuron_device *nd, int nc_id, int qid)
 		ndmar_h2t_ring_state_clr(ring);
 		queue->owner = 0;
 	}
+	WRITE_ONCE(nd->h2t_queue_eng_id[nc_id][qid], -1);
 
 done:
 	ndmar_release_engine(eng);
+unlock:
+	mutex_unlock(&nd->h2t_queue_lock);
 	return ret;
 }
 
@@ -601,7 +654,7 @@ int ndmar_eng_get_state(struct neuron_device *nd, int eng_id, struct neuron_dma_
  *    from registers for the tx/rx descriptor rings for a given ring.
  *    also return the MCs for vetting
  */
-int ndmar_queue_get_descriptor_info(struct neuron_device *nd, u8 eng_id, u8 qid,
+int ndmar_queue_get_descriptor_info(struct neuron_device *nd, u32 eng_id, u32 qid,
 				  struct mem_chunk **tx_mc, struct mem_chunk **rx_mc, u64 *tx_pa, u64 *rx_pa, 
 				  u32 *tx_size, u32 *rx_size)
 {
@@ -618,19 +671,19 @@ int ndmar_queue_get_descriptor_info(struct neuron_device *nd, u8 eng_id, u8 qid,
 	udma = &eng->udma;
 
 	if (udma_q_handle_get( udma, qid, UDMA_TX, &hw_q) != 0) {
-			ret = -EINVAL;
-			goto done;
+		ret = -EINVAL;
+		goto done;
 	}
 	if (reg_read32(&hw_q->q_regs->rings.drbp_high, &high)) {
-		return -EIO;
+		ret = -EIO;
 		goto done;
 	}
 	if (reg_read32(&hw_q->q_regs->rings.drbp_low, &low)) {
-		return -EIO;
+		ret = -EIO;
 		goto done;
 	}
 	if (reg_read32(&hw_q->q_regs->rings.drl, tx_size)) {
-		return -EIO;
+		ret = -EIO;
 		goto done;
 	}
 	*tx_pa = ((u64)high<<32) | low;
@@ -640,15 +693,15 @@ int ndmar_queue_get_descriptor_info(struct neuron_device *nd, u8 eng_id, u8 qid,
 		goto done;
 	}
 	if (reg_read32(&hw_q->q_regs->rings.drbp_high, &high)) {
-		return -EIO;
+		ret = -EIO;
 		goto done;
 	}
 	if (reg_read32(&hw_q->q_regs->rings.drbp_low, &low)) {
-		return -EIO;
+		ret = -EIO;
 		goto done;
 	}
 	if (reg_read32(&hw_q->q_regs->rings.drl, rx_size)) {
-		return -EIO;
+		ret = -EIO;
 		goto done;
 	}
 	*rx_pa = ((u64)high<<32) | low;
@@ -693,6 +746,9 @@ void ndmar_preinit(struct neuron_device *nd)
 		eng->eng_id = i;
 		mutex_init(&eng->lock);
 	}
+	memset(nd->h2t_queue_eng_id, 0xff, sizeof(nd->h2t_queue_eng_id)); // -1: no queue allocated
+	mutex_init(&nd->h2t_queue_lock);
+	mutex_init(&nd->h2t_reset_lock);
 }
 
 static int ndmar_init_nc(struct neuron_device *nd, int nc_idx, bool init_h2t_eng)
@@ -717,7 +773,10 @@ static int ndmar_init_nc(struct neuron_device *nd, int nc_idx, bool init_h2t_eng
 
 	// allocate H2T engines and rings
 	eng_id = ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, nc_idx);
-	if ((eng_id < start_eng || eng_id > end_eng) && init_h2t_eng) {
+	if ((eng_id < start_eng || eng_id > end_eng) && init_h2t_eng && nd->ndma_engine[eng_id].h2t_skip_reset) {
+		pr_info("nd%02d: h2t engine %d not reinitialized: an nc outside the reset has a ring on it\n",
+			nd->device_index, eng_id);
+	} else if ((eng_id < start_eng || eng_id > end_eng) && init_h2t_eng) {
 		ret = ndmar_eng_init(nd, eng_id);
 		if (ret) {
 			pr_err("nd%d: DMA eng%d init failed - %d\n", nd->device_index, eng_id, ret);
@@ -727,7 +786,7 @@ static int ndmar_init_nc(struct neuron_device *nd, int nc_idx, bool init_h2t_eng
 
 	const int qid = ndhal->ndhal_ndmar.ndmar_get_h2t_def_qid(nc_idx);
 
-	ret = ndmar_h2t_ring_alloc(nd, nc_idx, qid);
+	ret = ndmar_h2t_ring_alloc(nd, nc_idx, eng_id, qid);
 	if (ret) {
 		pr_err("nd%d:nc%d H2T ring allocation failed - %d\n", nd->device_index, nc_idx, ret);
 		return ret;
@@ -811,38 +870,50 @@ static void ndmar_h2t_ring_free_all(struct neuron_device *nd, int nc_idx)
 	struct ndma_eng *eng;
 	struct ndma_queue *queue;
 	struct ndma_ring *ring;
-	const int eng_id = ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, nc_idx);
+	const int def_eng_id = ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, nc_idx);
+	const int def_qid = ndhal->ndhal_ndmar.ndmar_get_h2t_def_qid(nc_idx);
+	int eng_id;
 	int qid;
-	
-	eng  = ndmar_acquire_engine(nd, eng_id);
-	if (eng == NULL) {
-		pr_err("nd%02d: fatal error unable to acquire engine %d", nd->device_index, eng_id);
-		return;
-	}
 
-	for (qid = 0; qid < ndhal->ndhal_udma.num_queues; qid++) {
-		queue = ndmar_get_queue(eng, qid);
-		ring = ndmar_get_ring(queue);
+	mutex_lock(&nd->h2t_queue_lock);
+	// rings requested with an h2t_eng_idx can live on any h2t engine, not just the nc's default one
+	for (eng_id = 0; eng_id < NUM_DMA_ENG_PER_DEVICE; eng_id++) {
+		if (eng_id != def_eng_id && !nd->ndma_engine[eng_id].used_for_h2t)
+			continue;
 
-		// The default queues do not go through the ndmar_h2t_ring_request path
-		// So they should be handled specially at cleanup too
-		if (qid == ndhal->ndhal_ndmar.ndmar_get_h2t_def_qid(nc_idx)) {
-			ndmar_h2t_ring_free(eng, ring);
+		eng = ndmar_acquire_engine(nd, eng_id);
+		if (eng == NULL) {
+			pr_err("nd%02d: fatal error unable to acquire engine %d", nd->device_index, eng_id);
 			continue;
 		}
 
-		if (ndmar_h2t_ring_is_allocated(ring) && ring->h2t_nc_id == nc_idx) {
-			if (ndmar_h2t_ring_is_h2t(ring)) {
-				// h2t queue free all resources
+		for (qid = 0; qid < ndhal->ndhal_udma.num_queues; qid++) {
+			queue = ndmar_get_queue(eng, qid);
+			ring = ndmar_get_ring(queue);
+
+			// The default queues do not go through the ndmar_h2t_ring_request path
+			// So they should be handled specially at cleanup too
+			if (eng_id == def_eng_id && qid == def_qid) {
 				ndmar_h2t_ring_free(eng, ring);
-			} else {
-				// service queue only clear state
-				ndmar_h2t_ring_state_clr(ring);
+				continue;
+			}
+
+			if (ndmar_h2t_ring_is_allocated(ring) && ring->h2t_nc_id == nc_idx) {
+				if (ndmar_h2t_ring_is_h2t(ring)) {
+					// h2t queue free all resources
+					ndmar_h2t_ring_free(eng, ring);
+				} else {
+					// service queue only clear state
+					ndmar_h2t_ring_state_clr(ring);
+				}
 			}
 		}
-	}
 
-	ndmar_release_engine(eng);
+		ndmar_release_engine(eng);
+	}
+	for (qid = 0; qid < DMA_MAX_Q_MAX; qid++)
+		WRITE_ONCE(nd->h2t_queue_eng_id[nc_idx][qid], -1);
+	mutex_unlock(&nd->h2t_queue_lock);
 }
 
 static void ndmar_close_nc(struct neuron_device *nd, int nc_idx)
@@ -854,6 +925,35 @@ static void ndmar_close_nc(struct neuron_device *nd, int nc_idx)
 	nd->dmar_init_done[nc_idx] = false;
 }
 
+/* ndmar_h2t_eng_set_skip_reset()
+ *
+ *    The h2t engine nc_idx uses by default is reset and reinitialized along with its cores, unless an
+ *    nc outside nc_map has a ring on it: rings for an nc can be allocated on any top level engine.
+ *    Decided once per reset, after the reset cores' rings are freed.  A device reset skips no engine.
+ */
+static void ndmar_h2t_eng_set_skip_reset(struct neuron_device *nd, int nc_idx, uint32_t nc_map)
+{
+	const int eng_id = ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, nc_idx);
+	struct ndma_eng *eng = ndmar_acquire_engine(nd, eng_id);
+	struct ndma_ring *ring;
+	bool skip = false;
+	int qid;
+
+	if (eng == NULL)
+		return;
+
+	for (qid = 0; qid < ndhal->ndhal_udma.num_queues; qid++) {
+		ring = ndmar_get_ring(ndmar_get_queue(eng, qid));
+		if (!ndmar_h2t_ring_is_allocated(ring) && !ndmar_h2t_ring_is_h2t(ring))
+			continue;
+		// -1 (claimed, owner not written yet) counts as an nc outside nc_map
+		if (ring->h2t_nc_id < 0 || ring->h2t_nc_id >= MAX_NC_PER_DEVICE || !(nc_map & (1 << ring->h2t_nc_id)))
+			skip = true;
+	}
+	eng->h2t_skip_reset = skip && (nc_map != NEURON_NC_MAP_DEVICE);
+	ndmar_release_engine(eng);
+}
+
 void ndmar_close_ncs(struct neuron_device *nd, uint32_t nc_map)
 {
 	int nc_idx;
@@ -863,6 +963,8 @@ void ndmar_close_ncs(struct neuron_device *nd, uint32_t nc_map)
 		}
 		if (nc_map == NEURON_NC_MAP_DEVICE || ((1 << nc_idx) & nc_map)) {
 			ndmar_close_nc(nd, nc_idx);
+			if (ndhal->ndhal_ndmar.nr_init_h2t_eng(nc_idx, nc_map))
+				ndmar_h2t_eng_set_skip_reset(nd, nc_idx, nc_map);
 		}
 	}
 }

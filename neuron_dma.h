@@ -55,7 +55,7 @@ int ndma_memcpy_mc_async(struct neuron_device *nd, struct mem_chunk *src_mc, str
  * ndma_memcpy_buf_to_mc() - Copyin data from given buffer to a memory chunk.
  *
  * @nd: neuron device which should be used for dma
- * @buffer: source buffer from which data should be copied
+ * @buf_pa: device dma address of the source buffer
  * @dst_mc: destination memory chunk to which data should be copied
  * @src_offset: offset in the source from where copy should start
  * @dst_offset: offset in the destination
@@ -63,7 +63,7 @@ int ndma_memcpy_mc_async(struct neuron_device *nd, struct mem_chunk *src_mc, str
  *
  * Return: 0 if copy succeeds, a negative error code otherwise.
  */
-int ndma_memcpy_buf_to_mc(struct neuron_device *nd, void *buffer, u64 src_offset,
+int ndma_memcpy_buf_to_mc(struct neuron_device *nd, dma_addr_t buf_pa, u64 src_offset,
 			  struct mem_chunk *dst_mc, u64 dst_offset, u64 size);
 
 /**
@@ -71,21 +71,21 @@ int ndma_memcpy_buf_to_mc(struct neuron_device *nd, void *buffer, u64 src_offset
  *
  * @nd: neuron device which should be used for dma
  * @src_mc: source memory chunk from which data should be copied
- * @buffer: destination buffer
+ * @buf_pa: device dma address of the destination buffer
  * @src_offset: offset in the source from where copy should start
  * @dst_offset: offset in the destination
  * @size: copy size.
  *
  * Return: 0 if copy succeeds, a negative error code otherwise.
  */
-int ndma_memcpy_buf_from_mc(struct neuron_device *nd, void *buffer, u64 dst_offset,
+int ndma_memcpy_buf_from_mc(struct neuron_device *nd, dma_addr_t buf_pa, u64 dst_offset,
 			    struct mem_chunk *src_mc, u64 src_offset, u64 size);
 
 /**
  * ndma_memcpy_dma_copy_descriptors() - Copy dma descriptors to mc which is backing a dma queue.
  *
  * @nd: neuron device which should be used for dma
- * @buffer: source buffer which contains the dma descriptors
+ * @buf_mc: source memory chunk which contains the dma descriptors
  * @queue_type: dma queue type(tx or rx)
  * @dst_mc: mc which backs the dma queue
  * @offset: offset in the queue.
@@ -93,7 +93,7 @@ int ndma_memcpy_buf_from_mc(struct neuron_device *nd, void *buffer, u64 dst_offs
  *
  * Return: 0 if copy succeeds, a negative error code otherwise.
  */
-int ndma_memcpy_dma_copy_descriptors(struct neuron_device *nd, void *buffer, u64 src_offset,
+int ndma_memcpy_dma_copy_descriptors(struct neuron_device *nd, struct mem_chunk *buf_mc, u64 src_offset,
 				     struct mem_chunk *dst_mc, u64 dst_offset, u64 size,
 				     u32 queue_type);
 
@@ -167,7 +167,7 @@ int ndma_memcpy64k(struct ndma_eng *eng, struct ndma_ring *ring, dma_addr_t src,
  *    add a completion entry to the ring 
  *
  */
-int ndma_memcpy_add_completion_desc( struct ndma_eng *eng, struct ndma_ring *ring, void * completion_buffer, int barrier_type);
+int ndma_memcpy_add_completion_desc( struct ndma_eng *eng, struct ndma_ring *ring, struct mem_chunk *completion_mc, u64 completion_off, int barrier_type);
 
 /**
  * Wait for completion by start transfer of a DMA between two host memory locations and polling

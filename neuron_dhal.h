@@ -80,7 +80,10 @@ struct ndhal_nc {
 
 struct ndhal_nq {
    u8 (*nnq_get_nqid) (struct neuron_device *nd, u8 nc_id, u8 index, u32 nq_type);
+   // program a queue's ring base and size; the enable bit is left to the runtime
    void (*nnq_set_hwaddr) (struct neuron_device *nd, u8 nc_id, u8 index, u32 nq_type, u32 size, u64 queue_pa);
+   // clear a queue's enable bit; its base and size are zeroed separately, after it drains
+   void (*nnq_hw_disable) (struct neuron_device *nd, u8 nc_id, u8 index, u32 nq_type);
    u8 (*nnq_get_nq_queue_count) (void);
 
    // h2d is shared between neuron cores so the nqids
@@ -104,6 +107,7 @@ struct ndhal_mpset {
 
 struct ndhal_ndmar {
     uint32_t (*ndmar_get_h2t_eng_id) (struct neuron_device *nd, uint32_t nc_id);
+    int (*ndmar_h2t_eng_idx_to_id) (int eng_idx); // NULL if the arch doesn't support h2t_eng_idx; -EINVAL if out of range
     int (*ndmar_get_h2t_def_qid) (uint32_t nc_id);
     int (*ndmar_ctx_queue_bit) (uint32_t h2d_eng_id, uint32_t qid);
     void (*ndmar_ctx_queue_from_bit) (int bit, uint32_t *h2d_eng_id, uint32_t *qid);
@@ -115,8 +119,14 @@ struct ndhal_ndmar {
 
 struct ndhal_fw_io {
     u32 new_readless_read_min_api_version;
+    // highest misc ram version the driver understands, 0 to report nothing to firmware
+    u32 max_misc_ram_version;
+    // lowest firmware version that knows GET_DATA host iATU regions, below it the driver doesn't ask
+    u32 get_num_host_iatu_regions_min_api_version;
+    // lowest misc ram version each feature needs, 0 if the platform doesn't have it.
+    // Each is at least the first firmware version that knows SET_MAX_VERSION.
+    u32 feature_min_misc_ram_ver[MISC_RAM_FEATURE_COUNT];
     int (*fw_io_topology) (struct fw_io_ctx *ctx, int pdev_index, int device_id, u32 *connected_device_ids, int *count);
-    int (*fw_io_register_readless_read_region) (struct fw_io_ctx *ctx, void __iomem *bar0, u64 bar0_size, void __iomem *bar2, u64 bar2_size);
     int (*fw_io_read_csr_array) (void **addrs, u32 *values, u32 num_csrs, bool operational);
     int (*fw_io_execute_request) (struct fw_io_ctx *ctx, u8 command_id, const u8 *req, u32 req_size, u8 *resp, u32 resp_size);
     int (*fw_io_post_metric) (struct fw_io_ctx *ctx, u8 *data, u32 size);
@@ -219,12 +229,6 @@ struct ndhal_perf {
     void (*perf_update_hbm_7200_supported) (struct neuron_device *nd);
 };
 
-struct ndhal_fw_metrics {
-    u32 max_misc_ram_version; // sent via SET_MAX_VERSION (vN/neuron_fw_metrics.h)
-    // decode one payload copied out by fw_layout_get_entry(); stub until schemas are adopted
-    int (*parse_payload) (struct neuron_device *nd, u16 type_id, const u8 *payload, u32 length);
-};
-
 struct neuron_dhal {
     unsigned int pci_device_id;
 
@@ -246,7 +250,6 @@ struct neuron_dhal {
 	struct ndhal_npe ndhal_npe;
     struct ndhal_tpb ndhal_tpb;
     struct ndhal_perf ndhal_perf;
-    struct ndhal_fw_metrics ndhal_fw_metrics;
     void (*ndhal_ext_cleanup) (void);
 };
 
