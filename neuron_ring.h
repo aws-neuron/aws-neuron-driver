@@ -7,6 +7,7 @@
 #define NEURON_RING_H
 
 #include <linux/atomic.h>
+#include <linux/workqueue.h>
 
 #include "udma/udma.h"
 #include "share/neuron_driver_shared.h"
@@ -28,23 +29,41 @@ struct ndma_eng;
 struct ndma_ring;
 
 /*
- * H2D DMA Completion Thread
- * -------------------------
- * one thread per ND.
- * It is shared across rings for completion, remote pinning, and submission work.
+ * H2D DMA Completion Workers
+ * --------------------------
+ * one work item per ctx queue on a per ND unbound workqueue.  The workqueue's
+ * max_active (see h2d_cmpltn_threads) caps how many queues are serviced at once.
+ * They are shared across rings for completion, remote pinning, and submission work.
  *
  * Async IO only.
  *
- * @thread: kthread handle
- * @wait_queue: wait queue used to sleep/wake the thread
+ * A work item never runs concurrently with itself, so a queue's work item owns the
+ * queue's consumer side state while it runs.  Completions are polled, so the work item
+ * requeues itself after each pass for as long as the queue's nonempty bit is set.
+ *
+ * @wq: completion workqueue, NULL until created
+ * @work: per ctx queue work items, indexed by ctx queue bit
  * @nonempty_ctxq_bitmap: bitmap of H2D ctx queues with pending work
- * @stop: set to request thread exit
+ * @stop: set to stop the work items from requeueing themselves
  */
+#define NDMA_H2D_MAX_CMPLTN_THREADS 8
+#define NDMA_H2D_NR_CTXQ_BITS 64
+
+/*
+ * @work: work item
+ * @nd: device the queue belongs to
+ * @bit: ctx queue bit of the queue
+ */
+struct ndma_h2d_cmpltn_work {
+	struct work_struct work;
+	struct neuron_device *nd;
+	u32 bit;
+};
+
 struct ndma_h2d_dma_cmpltn_thread {
-	struct task_struct *thread;
-	wait_queue_head_t wait_queue;
+	struct workqueue_struct *wq;
+	struct ndma_h2d_cmpltn_work work[NDMA_H2D_NR_CTXQ_BITS];
 	atomic64_t nonempty_ctxq_bitmap;
-	u32 rr_start_bit;
 	volatile bool stop;
 };
 
@@ -62,7 +81,7 @@ void ndma_h2d_stop_cmpltn_thread(struct neuron_device *nd);
  * consumes from head CQE and clears it. Each CQE contains a sequence number,
  * a completion result, and an opaque context pointer.
  *
- * Correctness: CQ is SPMC (one driver kthread writes per ND; multiple runtime
+ * Correctness: CQ is SPMC (one driver work item writes per CQ; multiple runtime
  * threads read). Runtime must lock; driver is lock-free. Both sides require
  * smp_wmb()/smp_rmb() barriers.
  *
@@ -105,7 +124,8 @@ struct ndma_h2t_dma_context {
 	u64               outstanding;        // outstanding data for this transfer - used to compute wait time. (vs pending)
 	int               pending_tx_transfers; // pending tx (m2s) transfers for this context. Used to update ring ptrs
 	int               pending_rx_transfers; // pending rx (s2m) transfers for this context (may differ from tx)
-	void             *completion_ptr;     // completion buffer pointer (host memory buffer we poll on for completions)
+	struct mem_chunk *completion_mc;      // mc backing the completion buffer (shared h2t slice or per-ctx non-h2t alloc)
+	u64               completion_off;     // byte offset of this ctx's completion buffer within completion_mc
 };
 
 struct ndma_h2t_dma_ioq;
@@ -113,7 +133,6 @@ struct ndma_h2t_dma_ioq;
 struct ndma_ring {
 	// TODO combine all the h2t stuff in a sub structure
 	struct mutex h2t_ring_lock;
-	struct udma_ring_ptr h2t_completion;  // TODO why are we using udma_ring_ptr...
 	struct mem_chunk *h2t_completion_mc;
 	struct ndma_h2t_dma_context h2t_dma_ctx[NEURON_DMA_H2T_CTX_HANDLE_CNT];
 	//TODO - these are blowing up ring size move them to h2t_dma_ioq
@@ -147,6 +166,7 @@ struct ndma_eng {
 	struct ndma_queue queues[DMA_MAX_Q_MAX];
 	struct udma udma;
 	bool used_for_h2t;
+	bool h2t_skip_reset; // for the reset in progress: an nc outside it has a ring on this h2t engine
 };
 
 /**
@@ -319,7 +339,7 @@ int ndmar_ack_completed(struct neuron_device *nd, u32 eng_id, u32 qid, u32 count
  *
  * Return: 0 on success, a negative error code otherwise.
  */
-int ndmar_queue_get_descriptor_info(struct neuron_device *nd, u8 eng_id, u8 qid,
+int ndmar_queue_get_descriptor_info(struct neuron_device *nd, u32 eng_id, u32 qid,
 				  struct mem_chunk **tx_mc, struct mem_chunk **rx_mc, u64 *tx_pa, u64 *rx_pa, 
 				  u32 *tx_size, u32 *rx_size);
 
@@ -359,16 +379,41 @@ int ndmar_h2t_ring_init(struct ndma_eng *eng, int qid);
 
 u32 ndmar_ring_get_desc_count(u32 v);
 
+/**
+ * ndmar_resolve_h2t_eng_id() - resolve a caller supplied h2t engine index to a DMA engine id
+ *
+ * @nd: Neuron device which contains the DMA engine
+ * @nc_id: neuron core id
+ * @h2t_eng_idx: h2t engine index, or NEURON_DMA_H2T_ENG_IDX_DEFAULT for nc_id's default engine
+ *
+ * Return DMA engine id, -EOPNOTSUPP if the arch doesn't support selecting an engine, -E2BIG if the
+ * index is out of range or the engine isn't set up for h2t.
+ */
+int ndmar_resolve_h2t_eng_id(struct neuron_device *nd, int nc_id, int h2t_eng_idx);
+
 /** 
  * ndmar_h2t_ring_request() - request a h2t ring
  *
  * @nd: Neuron device which contains the DMA engine
  * @nc_id: neuron core id
+ * @eng_id: h2t DMA engine to allocate the ring on (see ndmar_resolve_h2t_eng_id())
  * @h2t: initialize ring to be used for h2t traffic
  * @rqid: returned id of the queue
  *
  */
-int ndmar_h2t_ring_request(struct neuron_device *nd, int nc_id, bool h2t, int *rqid);
+int ndmar_h2t_ring_request(struct neuron_device *nd, int nc_id, int eng_id, bool h2t, int *rqid);
+
+/**
+ * ndmar_h2t_queue_eng_id() - DMA engine an nc's h2t queue lives on
+ *
+ * @nd: Neuron device which contains the DMA engine
+ * @nc_id: neuron core id
+ * @qid: h2t queue id
+ *
+ * Return the engine the queue was allocated on (ndmar_h2t_ring_request()), or nc_id's default h2t engine
+ * for its default queue and for queues it hasn't allocated.
+ */
+int ndmar_h2t_queue_eng_id(struct neuron_device *nd, int nc_id, int qid);
 
 /** 
  * ndmar_h2t_ring_release()

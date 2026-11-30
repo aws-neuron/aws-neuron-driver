@@ -29,6 +29,7 @@
 #include "neuron_ham_throttle.h"
 #include "neuron_fw_io.h"
 #include "neuron_fw_layout.h"
+#include "neuron_fw_metrics.h"
 
 #ifndef static_assert
 #define static_assert(expr, ...)
@@ -92,6 +93,28 @@ struct neuron_ham_throttle {
 	u32 agg_count[MAX_NC_PER_DEVICE];
 };
 
+/**
+ * struct neuron_secure_mode - per-device Secure Neuron state.
+ *
+ * @lock: serializes programming of the host iATU regions.
+ * @enabled: set once the host iATU regions have been programmed (see
+ *           NEURON_IOCTL_SET_HOST_IATU_REGIONS), or when post-reset config finds
+ *           them already programmed in firmware. Switches H2T transfers to
+ *           buffered io. Only ever set to true, so post-reset config writes it
+ *           without @lock; read locklessly by the dma path via READ_ONCE().
+ * @num_entries: number of valid entries in @entries. 0 while @enabled if the
+ *               regions were found already programmed, until the next
+ *               successful NEURON_IOCTL_SET_HOST_IATU_REGIONS.
+ * @entries: the iATU regions that were programmed, kept so later calls can be
+ *           checked against them.
+ */
+struct neuron_secure_mode {
+	struct mutex lock;
+	bool enabled;
+	u8 num_entries;
+	struct fw_io_iatu_entry entries[NEURON_IOCTL_MAX_IATU_ENTRIES];
+};
+
 struct neuron_device {
 	struct pci_dev *pdev;
 	int device_index;
@@ -107,9 +130,27 @@ struct neuron_device {
 
 	bool dmar_init_done[MAX_NC_PER_DEVICE];
 	struct ndma_eng ndma_engine[NUM_DMA_ENG_PER_DEVICE];
+	// DMA engine of each h2t queue an nc allocated, -1 if none. A queue can be allocated on any top level
+	// engine, so this is what maps an nc's qid to its ring. qids are kept unique per nc across engines.
+	s16 h2t_queue_eng_id[MAX_NC_PER_DEVICE][DMA_MAX_Q_MAX];
+	struct mutex h2t_queue_lock; // serializes h2t queue allocation and release
+
+	// held for operations that disrupt H2D DMA engines - reset, host link iATU programming,
+	// an h2t queue allocation on another nc's engine waits for it. Taken before h2t_queue_lock.
+	struct mutex h2t_reset_lock;
+
 	struct mem_chunk *ndma_q_dummy_mc; // when any DMA queue is reset, it would set to point to this mc
 
 	void *fw_io_ctx;
+
+	// firmware's misc ram version, read when the driver reports its own, 0 until read.
+	// volatile: written by the metrics thread
+	volatile u32 fw_misc_ram_version;
+	// whether firmware acked min(firmware's, driver's) misc ram version. volatile: written by the metrics thread
+	volatile bool misc_ram_version_acked;
+	// set by a device reset, cleared when the metrics thread reports the version again
+	volatile bool misc_ram_version_stale;
+	struct neuron_secure_mode secure_mode;
 
 	struct neuron_mempool_set mpset;
 
@@ -133,6 +174,8 @@ struct neuron_device {
 	struct neuron_metrics metrics; // aggregated metrics
 
 	struct neuron_fw_layout fw_layout; // reader for the firmware HBM layout
+
+	struct neuron_fw_metrics fw_metrics; // metrics decoded from the firmware HBM layout
 
 	struct neuron_power power; // stats about device power utilization
 

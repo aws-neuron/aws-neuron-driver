@@ -18,22 +18,22 @@
 #include "neuron_cdev.h"
 #include "neuron_pci.h"
 #include "neuron_dma.h"
+#include "neuron_mempool.h"
 #include "neuron_test.h"
 
 MODULE_DESCRIPTION("Neuron Driver");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("2.31.8.0");
+MODULE_VERSION("2.32.6.0");
 MODULE_ALIAS("pci:v00001d0fd00007064sv*sd*bc*sc*i*");
 
-const char driver_version[] = "2.31.8.0";
-const char driver_revision[] = "63b8760cad44a0c5c428065e92595d88203b7f51";
+const char driver_version[] = "2.32.6.0";
+const char driver_revision[] = "aab0b2fa6b701eb471de638f847c934818853432";
 
 #ifdef CONFIG_FAULT_INJECTION
 
 extern struct fault_attr neuron_fail_nc_mmap;
 extern struct fault_attr neuron_fail_dma_wait;
 extern struct fault_attr neuron_fail_mc_alloc;
-extern struct fault_attr neuron_fail_fwio_read;
 extern struct fault_attr neuron_fail_fwio_post_metric;
 
 static struct dentry *dbgfs_root;
@@ -44,7 +44,6 @@ static void neuron_module_init_debugfs(void)
 	fault_create_debugfs_attr("fail_nc_mmap", dbgfs_root, &neuron_fail_nc_mmap);
 	fault_create_debugfs_attr("fail_dma_wait", dbgfs_root, &neuron_fail_dma_wait);
 	fault_create_debugfs_attr("fail_mc_alloc", dbgfs_root, &neuron_fail_mc_alloc);
-	fault_create_debugfs_attr("fail_fwio_read", dbgfs_root, &neuron_fail_fwio_read);
 	fault_create_debugfs_attr("fail_fwio_post_metric", dbgfs_root,
 				  &neuron_fail_fwio_post_metric);
 }
@@ -78,6 +77,10 @@ static int __init neuron_module_init(void)
 	neuron_module_init_debugfs();
 #endif
 	ntest_init();
+
+	ret = mpset_module_init();
+	if (ret)
+		return ret;
 
 	ret = ncdev_module_init();
 	if (ret)

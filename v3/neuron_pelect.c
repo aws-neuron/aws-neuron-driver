@@ -1925,8 +1925,8 @@ void npe_pds_config_init(void)
 	int partition_sz;
 	int server_id; 
 	int rack_id;
-	int max_racks_per_pod;
-	int max_servers_per_rack;
+	int num_racks_per_pod;
+	int num_servers_per_rack;
 
 	if (initialized) {
 		return;
@@ -2001,18 +2001,53 @@ void npe_pds_config_init(void)
 	// map server/rack to node id.  TODO covert to mapping function
 	//
 	if (ndhal->ndhal_arch.platform->type == NEURON_PLATFORM_TYPE_MAX) {
-		max_racks_per_pod = 2;
-		max_servers_per_rack = 18;
+		/* for MAX, pod node id mapping are:
+		 *
+		 *     rack_id   server_id     pod-node-id
+		 *   ----------+-----------+-------------
+		 *       0          0             0
+		 *       0          1             1
+		 *       .          .             .
+		 *       .          .             .
+		 *       .          .             .
+		 *       0         16            16
+		 *       0         17            17
+		 *       1          0            18
+		 *       1          1            19
+		 *       .          .             .
+		 *       .          .             .
+		 *       .          .             .
+		 *       1         16            34
+		 *       1         17            35
+		 */
+		num_racks_per_pod = 2;
+		num_servers_per_rack = 18;
+
+		if ((rack_id >= 0) && (rack_id < num_racks_per_pod) && (server_id >= 0) && (server_id < num_servers_per_rack)) {
+			ndhal_pelect_data.node_id = rack_id * num_servers_per_rack + server_id;
+		} else {
+			ndhal_pelect_data.node_id = -1;
+		}
 	} else {
-		max_racks_per_pod = 2;
-		max_servers_per_rack = 2;
+		/* for PDS, pod node id mapping are:
+		 *
+		 *     rack_id   server_id     pod-node-id
+		 *   ----------+-----------+-------------
+		 *       0          0             0
+		 *       0          1             1
+		 *       1          0             3
+		 *       1          1             2
+		 */
+		num_racks_per_pod = 2;
+		num_servers_per_rack = 2;
+
+		if ((rack_id >= 0) && (rack_id < num_racks_per_pod) && (server_id >= 0) && (server_id < num_servers_per_rack)) {
+			ndhal_pelect_data.node_id = rack_id ? (((num_servers_per_rack * 2) - 1) - server_id) : server_id;
+		} else {
+			ndhal_pelect_data.node_id = -1;
+		}
 	}
 
-	if ((rack_id >= 0) && (rack_id < max_racks_per_pod) && (server_id >= 0) && (server_id < max_servers_per_rack)) {
-		ndhal_pelect_data.node_id = rack_id ? (((max_servers_per_rack * 2) - 1) - server_id) : server_id;
-	} else {
-		ndhal_pelect_data.node_id = -1;
-	}
 
 done:
 	// TODO - correctly report topology discovery/election failure once interfaces become more mature

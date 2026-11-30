@@ -129,7 +129,8 @@ static void nmmap_remove_node_rbtree(struct rb_root *root, struct nmmap_node *mm
 	rb_erase(&mmap->node, root);
 }
 
-void nmmap_create_node(struct neuron_device *nd, void *va, pid_t pid, u64 size, u64 pa, u64 neuron_pa)
+void nmmap_create_node(struct neuron_device *nd, void *va, pid_t pid, u64 size, u64 pa, u64 neuron_pa,
+		       struct mem_chunk *mc)
 {
 	// Now insert the va in rb tree
 	int slot;
@@ -137,11 +138,11 @@ void nmmap_create_node(struct neuron_device *nd, void *va, pid_t pid, u64 size, 
 
 	slot = npid_find_process_slot(nd);
 	if (slot == -1)
-		return;
+		goto fail;
 	mmap = kzalloc(sizeof(struct nmmap_node), GFP_KERNEL);
 	if (!mmap) {
 		pr_err("nd%d: failed to alloc mmap\n", nd->device_index);
-		return;
+		goto fail;
 	}
 	// On failure we won't be inserting into the tree. This would lead to a situtation
 	// where mmap is fine but any register VA API etc that is used to look for VA in the
@@ -154,9 +155,16 @@ void nmmap_create_node(struct neuron_device *nd, void *va, pid_t pid, u64 size, 
 	mmap->free_callback = NULL;
 	mmap->dmabuf_ref_cnt = 0;
 	mmap->neuron_pa = neuron_pa;
+	mmap->mc = mc;
 	write_lock(&nd->mpset.rbmmaplock);
 	nmmap_insert_node_rbtree(&nd->mpset.mmap_root[slot], mmap);
 	write_unlock(&nd->mpset.rbmmaplock);
+	return;
+
+fail:
+	// no node to own the mmap ref
+	if (mc)
+		mc_put(&mc, MC_REF_TYPE_MMAP);
 }
 
 static void nmmap_delete_node(struct vm_area_struct *vma)
@@ -164,6 +172,7 @@ static void nmmap_delete_node(struct vm_area_struct *vma)
 	struct neuron_device *nd = (struct neuron_device *)vma->vm_private_data;
 	void (*free_callback)(void *data) = NULL;
 	void *data = NULL;
+	struct mem_chunk *mc = NULL;
 	int slot;
 	struct nmmap_node *mmap;
 	slot = npid_find_process_slot(nd);
@@ -184,6 +193,7 @@ static void nmmap_delete_node(struct vm_area_struct *vma)
 			free_callback = mmap->free_callback;
 			data = mmap->data;
 		}
+		mc = mmap->mc;
 		kfree(mmap);
 	} else {
 		pr_err("FAILED to delete mmap 0x%llx, pid: %d, dev: %d, slot: %d\n", (u64)(void*)vma->vm_start, task_tgid_nr(current), nd->device_index, slot);
@@ -191,6 +201,9 @@ static void nmmap_delete_node(struct vm_area_struct *vma)
 	write_unlock(&nd->mpset.rbmmaplock);
 	if (free_callback)
 		free_callback(data);
+	// mc_put() may free the mc, which takes mpset->lock, so do it outside rbmmaplock
+	if (mc)
+		mc_put(&mc, MC_REF_TYPE_MMAP);
 }
 
 /* Cleanup all mmaped entries when the process goes away
@@ -212,6 +225,7 @@ void nmmap_delete_all_nodes(struct neuron_device *nd)
 	do {
 		void (*free_callback)(void *data) = NULL;
 		void *data = NULL;
+		struct mem_chunk *mc = NULL;
 
 		write_lock(&nd->mpset.rbmmaplock);
 		root_node = nd->mpset.mmap_root[slot].rb_node; /* top of the tree */
@@ -224,6 +238,7 @@ void nmmap_delete_all_nodes(struct neuron_device *nd)
 					free_callback = mmap->free_callback;
 					data = mmap->data;
 				}
+				mc = mmap->mc;
 				kfree(mmap);
 			} else {
 				pr_err("found mmap entry from another process, bailing out %d != %d", task_tgid_nr(current), mmap->pid);
@@ -233,6 +248,8 @@ void nmmap_delete_all_nodes(struct neuron_device *nd)
 		write_unlock(&nd->mpset.rbmmaplock);
 		if (free_callback)
 			free_callback(data);
+		if (mc)
+			mc_put(&mc, MC_REF_TYPE_MMAP);
 	} while (root_node != NULL);
 }
 
@@ -243,6 +260,8 @@ u64 nmmap_offset(struct mem_chunk *mc)
 
 /**
  * nmmap_get_mc() - Return mem_chunk for given vma.
+ *
+ * Takes an MC_REF_TYPE_MMAP reference on the returned mc, caller must mc_put() it on failure.
  */
 static struct mem_chunk *nmmap_get_mc(struct neuron_device *nd, struct vm_area_struct *vma)
 {
@@ -257,9 +276,7 @@ static struct mem_chunk *nmmap_get_mc(struct neuron_device *nd, struct vm_area_s
 
 	pa = offset;
 
-	read_lock(&nd->mpset.rblock);
-	mc = mpset_search_mc(&nd->mpset, pa);
-	read_unlock(&nd->mpset.rblock);
+	mc = mpset_search_mc_get(&nd->mpset, pa, MC_REF_TYPE_MMAP);
 	if (mc == NULL) {
 		// if we couldn't find mc and it's not a special resource, kick out an error
 		if (nmap_dm_special_resource_addr_valid( offset, size, NULL, &readonly, &bar_num))
@@ -268,11 +285,11 @@ static struct mem_chunk *nmmap_get_mc(struct neuron_device *nd, struct vm_area_s
 	}
 	if (!IS_ALIGNED(mc->size, PAGE_SIZE)) {
 		pr_err("nd%d: invalid size %llx for mmap()\n", nd->device_index, mc->size);
-		return NULL;
+		goto fail;
 	}
 	if (!IS_ALIGNED(mc->pa, PAGE_SIZE)) {
 		pr_err("nd%d: unaligned address %llx for mmap()\n", nd->device_index, mc->pa);
-		return NULL;
+		goto fail;
 	}
 
 	/* Contiguous scratchpad is a special kind of region that grows from the end of the main
@@ -280,30 +297,29 @@ static struct mem_chunk *nmmap_get_mc(struct neuron_device *nd, struct vm_area_s
 	 * A scratchpad var can span multiple contiguous scratchpad pages, so we must allow mmap across
 	 * memchunk boundaries.
 	*/
-	if (mc->size != size && mc->alloc_type != NEURON_MEMALLOC_TYPE_CONTIGUOUS_SCRATCHPAD_DEVICE) {
+	if (mc->size != size && NEURON_MEMALLOC_TYPE(mc->alloc_type) != NEURON_MEMALLOC_TYPE_CONTIGUOUS_SCRATCHPAD_DEVICE) {
 		if (nmap_dm_special_resource_addr_valid(offset, size, NULL, NULL, NULL)) {
 			pr_err("nd%d: partial mmap of mc not supported(%llx != %llx)\n", nd->device_index,
 					mc->size, size);
 		}
-		return NULL;
-	} else if (mc->alloc_type == NEURON_MEMALLOC_TYPE_CONTIGUOUS_SCRATCHPAD_DEVICE) {
+		goto fail;
+	} else if (NEURON_MEMALLOC_TYPE(mc->alloc_type) == NEURON_MEMALLOC_TYPE_CONTIGUOUS_SCRATCHPAD_DEVICE) {
 		if (mc->pa + size > mc->mp->main_pool_end_addr) {
 			pr_err("nd%d: mmap of %lld bytes beginning at 0x%llx exceeds end of genpool (0x%llx)",
 				nd->device_index, size, mc->pa, mc->mp->main_pool_end_addr);
-			return NULL;
+			goto fail;
 		}
 	}
 	return mc;
+
+fail:
+	mc_put(&mc, MC_REF_TYPE_MMAP);
+	return NULL;
 }
 
 struct mem_chunk *nmmap_get_mc_from_pa(struct neuron_device *nd, phys_addr_t pa)
 {
-	struct mem_chunk *mc;
-	read_lock(&nd->mpset.rblock);
-	mc = mpset_search_mc(&nd->mpset, pa);
-	read_unlock(&nd->mpset.rblock);
-
-	return mc;			
+	return mpset_search_mc_get(&nd->mpset, pa, MC_REF_TYPE_INTERNAL);
 }
 
 static const struct vm_operations_struct nmmap_dm_vm_ops = {
@@ -343,8 +359,8 @@ static int nmmap_dm_mc(struct neuron_device *nd, struct vm_area_struct *vma, str
 
 	// Readonly access for other processes for memory whose lifespan is not per device
 	if (mc->pid != task_tgid_nr(current) && mc->lifespan != MC_LIFESPAN_DEVICE) {
-		vm_flags_clear(vma, VM_WRITE);
-		pgprot_val(vma->vm_page_prot) &= ~VM_WRITE;
+		vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
+		vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
 	}
 
 	pa = mc->pa;
@@ -358,7 +374,7 @@ static int nmmap_dm_mc(struct neuron_device *nd, struct vm_area_struct *vma, str
 
 	// Insert the virtual address into tree so that we can do search using VA
 	nmmap_create_node(nd, (void *)vma->vm_start, task_tgid_nr(current),
-			  (u64)(vma->vm_end - vma->vm_start), (bar4_offset + nd->npdev.bar4_pa), pa);
+			  (u64)(vma->vm_end - vma->vm_start), (bar4_offset + nd->npdev.bar4_pa), pa, mc);
 
 	// set the vm ops to cleanup on unmap
 	vma->vm_private_data = (void *)nd;
@@ -391,8 +407,8 @@ static int nmap_dm_special(struct neuron_device *nd, struct vm_area_struct *vma)
 		return nmmap_dm_root(nd, vma);
 	
 	if (readonly) {
-		vm_flags_clear(vma, VM_WRITE);
-		pgprot_val(vma->vm_page_prot) &= ~VM_WRITE;
+		vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
+		vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
 	}
 
 	// This special device memory is always a register space, disable caching for it
@@ -415,7 +431,7 @@ static int nmap_dm_special(struct neuron_device *nd, struct vm_area_struct *vma)
 
 	// Insert the virtual address into tree so that we can do search using VA
 	nmmap_create_node(nd, (void *)vma->vm_start, task_tgid_nr(current),
-					  size, (offset + bar_pa), (u64)-1);
+					  size, (offset + bar_pa), (u64)-1, NULL);
 
 	// set the vm ops to cleanup on unmap
 	vma->vm_private_data = (void *)nd;
@@ -435,24 +451,17 @@ static int nmap_dm_special(struct neuron_device *nd, struct vm_area_struct *vma)
  *    Caveat:
  *      root is allowed to map hbm w/o inserting 
  */
-int nmmap_mem(struct neuron_device *nd, struct vm_area_struct *vma)
+static int nmmap_mem_mc(struct neuron_device *nd, struct vm_area_struct *vma, struct mem_chunk *mc)
 {
 	int ret;
-	struct mem_chunk *mc;
-
-	mc = nmmap_get_mc(nd, vma);
-	if (mc == NULL) {
-		// no memchunk found. Only allow special regions to be mapped or allow root to map arbitrary device mem
-		return nmap_dm_special(nd, vma);
-	}
 
 	if (mc->mem_location == MEM_LOC_DEVICE)
 		return nmmap_dm_mc(nd, vma, mc);
 
 	// Readonly access for other processes for memory whose lifespan is not per device
 	if (mc->pid != task_tgid_nr(current) && mc->lifespan != MC_LIFESPAN_DEVICE) {
-		vm_flags_clear(vma, VM_WRITE);
-		pgprot_val(vma->vm_page_prot) &= ~VM_WRITE;
+		vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
+		vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
 	}
 
 #ifdef CONFIG_FAULT_INJECTION
@@ -468,11 +477,29 @@ int nmmap_mem(struct neuron_device *nd, struct vm_area_struct *vma)
 
 	// Insert the virtual address into tree so that we can do search using VA
 	nmmap_create_node(nd, (void *)vma->vm_start, task_tgid_nr(current),
-			  (u64)(vma->vm_end - vma->vm_start), mc->pa, (u64)-1);
+			  (u64)(vma->vm_end - vma->vm_start), mc->pa, (u64)-1, mc);
 	// set the vm ops to cleanup on unmap
 	vma->vm_private_data = (void *)nd;
 	vma->vm_ops = &nmmap_dm_vm_ops;
 	return 0;
+}
+
+int nmmap_mem(struct neuron_device *nd, struct vm_area_struct *vma)
+{
+	int ret;
+	struct mem_chunk *mc;
+
+	mc = nmmap_get_mc(nd, vma);
+	if (mc == NULL) {
+		// no memchunk found. Only allow special regions to be mapped or allow root to map arbitrary device mem
+		return nmap_dm_special(nd, vma);
+	}
+
+	// on success the mmap ref is owned by the mmap node and dropped when the node is deleted
+	ret = nmmap_mem_mc(nd, vma, mc);
+	if (ret)
+		mc_put(&mc, MC_REF_TYPE_MMAP);
+	return ret;
 }
 
 /**

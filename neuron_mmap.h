@@ -70,6 +70,8 @@ struct nmmap_node {
 
 	/* dmabuf usage count */
 	u32 dmabuf_ref_cnt;
+
+	struct mem_chunk *mc; // mc backing this mapping, holds a MC_REF_TYPE_MMAP ref. NULL if not a mc mapping
 };
 
 /**
@@ -102,8 +104,11 @@ struct neuron_dm_special_mmap_ent {
  * @size: size of the mapped memory
  * @pa: physical address of the device memory in host address space
  * @neuron_pa: physical address in Neuron address space
+ * @mc: mc backing the mapping or NULL. The node takes ownership of the caller's
+ *      MC_REF_TYPE_MMAP ref, it is dropped when the node is deleted (or here on failure)
  */
-void nmmap_create_node(struct neuron_device *nd, void *va, pid_t pid, u64 size, u64 pa, u64 neuron_pa);
+void nmmap_create_node(struct neuron_device *nd, void *va, pid_t pid, u64 size, u64 pa, u64 neuron_pa,
+		       struct mem_chunk *mc);
 
 /**
  * nmmap_delete_node - Deletes all mmap nodes for the current PID. If external drivers have any free function regsistered
@@ -156,6 +161,7 @@ struct nmmap_node *nmmap_search_va(struct neuron_device *nd, void *va);
  * @nd: neuron device
  * @pa: physical address with the mc
  *
+ * Takes an MC_REF_TYPE_INTERNAL reference on the returned mc, caller must mc_put() it.
  */
 struct mem_chunk *nmmap_get_mc_from_pa(struct neuron_device *nd, phys_addr_t pa);
 

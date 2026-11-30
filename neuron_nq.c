@@ -42,7 +42,7 @@ static int nnq_halt(struct neuron_device *nd, u8 nc_id, u8 eng_index, u32 nq_typ
 		return 0;
 	}
 
-	ndhal->ndhal_nq.nnq_set_hwaddr(nd, nc_id, eng_index, nq_type, 0, 0);
+	ndhal->ndhal_nq.nnq_hw_disable(nd, nc_id, eng_index, nq_type);
 
 	return 0;
 }
@@ -63,6 +63,8 @@ static int nnq_destroy(struct neuron_device *nd, u8 nc_id, u8 eng_index, u32 nq_
 		return 0;
 	}
 
+	// the queue was disabled by nnq_halt() and has drained; clear its ring before freeing it
+	ndhal->ndhal_nq.nnq_set_hwaddr(nd, nc_id, eng_index, nq_type, 0, 0);
 	mc_free(&nd->nq_mc[nc_id][nq_id]);
 
 	return 0;
@@ -183,6 +185,8 @@ void nnq_destroy_nc(struct neuron_device *nd, u8 nc_id)
 static void nnq_h2d_destroy(struct neuron_device *nd, pid_t owner)
 {
 	int h2d_nqid;
+	struct mem_chunk *nq_mcs[NUM_H2D_DMA_PER_DEVICE] = {};
+	bool nq_enabled = false;
 	if (nd == NULL)
 		return;
 
@@ -206,17 +210,30 @@ static void nnq_h2d_destroy(struct neuron_device *nd, pid_t owner)
 		if (owner != 0 && nd->h2d_nq_mc[h2d_nqid]->pid != owner)
 			continue;
 
+		nq_enabled = true;
 		uint32_t h2d_engine_id = ndhal->ndhal_nq.nnq_get_h2d_id(h2d_nqid);
 		u32 enable_val = 0xdeadbeef;
 		ndhal->ndhal_nq.nnq_get_nq_h2d_enable(nd, h2d_engine_id, &enable_val);
 		if (enable_val != NOTIFIC_NQ_ENABLE_RESET_VALUE) {
 			pr_warn("Failed to disable H2D Notification Queue %u (enable=0x%x). Cleaning Notification queue without disabling", h2d_engine_id, enable_val);
 		}
-		mc_free(&nd->h2d_nq_mc[h2d_nqid]);
+		nq_mcs[h2d_nqid] = nd->h2d_nq_mc[h2d_nqid];
 		nd->h2d_nq_mc[h2d_nqid] = NULL;
 	}
 	mutex_unlock(&nd->lock);
-
+	if (nq_enabled) {
+		// The NQ has been disabled above, but the hardware may still have an
+		// in-flight notification write targeting the backing memory. There is no
+		// completion/drain state to poll on for the notification queue, so sleep
+		// briefly to let any pending write land before freeing the memchunks.
+		msleep(1);
+		for (h2d_nqid = 0; h2d_nqid < NUM_H2D_DMA_PER_DEVICE; h2d_nqid++) {
+			if (nq_mcs[h2d_nqid] != NULL) {
+				mc_free(&nq_mcs[h2d_nqid]);
+				nq_mcs[h2d_nqid] = NULL;
+			}
+		}
+	}
 }
 
 void nnq_destroy_all(struct neuron_device *nd)

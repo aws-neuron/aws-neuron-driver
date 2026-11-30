@@ -458,6 +458,29 @@ static void nnq_set_hwaddr_v2(struct neuron_device *nd, u8 nc_id, u8 index, u32 
 	notific_write_nq_f_size(apb_base, index, size);
 }
 
+/**
+ * nnq_hw_disable() - clear a queue's enable bit
+ *
+ * Teardown disables a queue, waits for in-flight notifications to drain, and only
+ * then zeroes its base and size with nnq_set_hwaddr(). Rewriting a live queue's base
+ * resets its tail and can land a late notification at the wrong address, which
+ * matters on rmmod after a hung or killed runtime left its queues enabled.
+ */
+static void nnq_hw_disable_v2(struct neuron_device *nd, u8 nc_id, u8 index, u32 nq_type)
+{
+	void *apb_base;
+	u8 queue = index;
+
+	if (nq_type == NQ_TYPE_TRACE_DMA) {
+		apb_base = nd->npdev.bar0 + notific_get_relative_offset_sdma_v2(nc_id, index);
+		queue = 0; // one queue per DMA block, as in nnq_set_hwaddr_v2()
+	} else {
+		apb_base = nd->npdev.bar0 + notific_get_relative_offset_v2(nc_id);
+	}
+
+	notific_disable_nq(apb_base, queue);
+}
+
 static const uint32_t v2_nnq_h2d_id_to_eng_id[] = {V2_D2H_IDX, V2_H2D_IDX};
 
 static int nnq_get_nq_h2d_id_v2(uint32_t h2d_eng_id)
@@ -793,22 +816,6 @@ static int fw_io_topology_v2(struct fw_io_ctx *ctx, int pdev_index, int device_i
 }
 
 /**
- * fw_io_register_readless_read_region() - Register readless read BAR regions
- * 
- * @param ctx: FWIO context
- * 
- * @return int: 0 on success. -1 on failure
- */
-static int fw_io_register_readless_read_region_v2(struct fw_io_ctx *ctx, void __iomem *bar0, u64 bar0_size, void __iomem *bar2, u64 bar2_size)
-{
-	if (fw_io_register_read_region(ctx, bar0, bar0_size, V2_MMAP_TPB_OFFSET)) {
-		pr_err("failed to register readless read BAR0 region\n");
-		return -1;
-	}
-	return 0;
-}
-
-/**
  * fw_io_read_csr_array() - Read the CSR array
  * 
  * @param addrs: array of CSR addresses to be read
@@ -933,6 +940,7 @@ static int nsysfsmetric_add_tensor_engine_node_v2(struct nsysfsmetric_metrics *m
 static const struct neuron_platform_desc v2_platform_std = {
 	.type = NEURON_PLATFORM_TYPE_STD,
 	.family = NEURON_PLATFORM_FAMILY_NONE,
+	.pci_host_base = V2_PCIE_A0_BASE,
 	.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 	.device_count = 16,
 	.default_node_cnt = 0,
@@ -985,6 +993,7 @@ static const struct neuron_platform_desc v2_platform_table[] = {
 		.instance_names = v2_trn1_2xl_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
 		.family = NEURON_PLATFORM_FAMILY_TRN1,
+		.pci_host_base = V2_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 1,
 		.default_node_cnt = 0,
@@ -998,6 +1007,7 @@ static const struct neuron_platform_desc v2_platform_table[] = {
 		.instance_names = v2_trn1_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
 		.family = NEURON_PLATFORM_FAMILY_TRN1,
+		.pci_host_base = V2_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 16,
 		.default_node_cnt = 0,
@@ -1013,6 +1023,7 @@ static const struct neuron_platform_desc v2_platform_table[] = {
 		.instance_names = v2_trn1n_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
 		.family = NEURON_PLATFORM_FAMILY_TRN1N,
+		.pci_host_base = V2_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 16,
 		.default_node_cnt = 0,
@@ -1028,6 +1039,7 @@ static const struct neuron_platform_desc v2_platform_table[] = {
 		.instance_names = v2_inf2_24xl_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
 		.family = NEURON_PLATFORM_FAMILY_INF2,
+		.pci_host_base = V2_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 6,
 		.default_node_cnt = 0,
@@ -1042,6 +1054,7 @@ static const struct neuron_platform_desc v2_platform_table[] = {
 		.instance_names = v2_inf2_small_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
 		.family = NEURON_PLATFORM_FAMILY_INF2,
+		.pci_host_base = V2_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 1,
 		.default_node_cnt = 0,
@@ -1055,6 +1068,7 @@ static const struct neuron_platform_desc v2_platform_table[] = {
 		.instance_names = v2_inf2_48xl_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
 		.family = NEURON_PLATFORM_FAMILY_INF2,
+		.pci_host_base = V2_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 12,
 		.default_node_cnt = 0,
@@ -1069,6 +1083,7 @@ static const struct neuron_platform_desc v2_platform_table[] = {
 		.instance_names = v2_inf2e_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
 		.family = NEURON_PLATFORM_FAMILY_TRN1N,
+		.pci_host_base = V2_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 16,
 		.default_node_cnt = 0,
@@ -1244,7 +1259,7 @@ static void ncdev_get_default_tpbs_for_hbm_v2(u32 hbm_index, u32 tpbs[MAX_NC_PER
  */
 static void ndma_get_wait_for_completion_time_v2(u32 count, bool async, u64 *first_wait_time, u64 *following_wait_time)
 {
-	u64 est_wait_time = 4 * (count -1);
+	u64 est_wait_time = (count > 1) ? (4 * (count - 1)) : 4;
 	*first_wait_time = async ? 1 : (est_wait_time - 3);
 	*following_wait_time = (est_wait_time * 100) - *first_wait_time;
 
@@ -1643,7 +1658,7 @@ int ndhal_register_funcs_v2(void) {
 
 	ndhal->ndhal_arch.platform = ndhal_select_platform_v2();
 	ndhal->ndhal_arch.narch_platform_ready = narch_platform_ready_v2;
-	ndhal->ndhal_address_map.pci_host_base = V2_PCIE_A0_BASE;
+	ndhal->ndhal_address_map.pci_host_base = ndhal->ndhal_arch.platform->pci_host_base;
 	ndhal->ndhal_address_map.mmap_nc_event_offset = V2_MMAP_NC_EVENT_OFFSET;
 	ndhal->ndhal_address_map.mmap_nc_sema_read_offset = V2_MMAP_NC_SEMA_READ_OFFSET;
 	ndhal->ndhal_address_map.mmap_nc_sema_set_offset = V2_MMAP_NC_SEMA_SET_OFFSET;
@@ -1664,8 +1679,6 @@ int ndhal_register_funcs_v2(void) {
 	ndhal->ndhal_reset.initiate_max_wait_time = V2_NR_RESET_INIT_MAX_TOTAL_WAIT_TIME_MS;
 	ndhal->ndhal_reset.retry_count = NR_RESET_RETRY_COUNT;
 	ndhal->ndhal_reset.nr_post_reset_config = nr_post_reset_config_v2;
-	ndhal->ndhal_fw_metrics.max_misc_ram_version = 0; // v2 never negotiates the fw HBM layout
-	ndhal->ndhal_fw_metrics.parse_payload = NULL;
 	ndhal->ndhal_topsp.ts_nq_init = ts_nq_init_v2;
 	ndhal->ndhal_topsp.ts_nq_destroy_one = ts_nq_destroy_one_v2;
 	ndhal->ndhal_topsp.ts_nq_get_nqid = ts_nq_get_nqid_v2;
@@ -1674,6 +1687,7 @@ int ndhal_register_funcs_v2(void) {
 	ndhal->ndhal_nc.nc_get_event_addr = nc_get_event_addr_v2;
 	ndhal->ndhal_nq.nnq_get_nqid = nnq_get_nqid_v2;
 	ndhal->ndhal_nq.nnq_set_hwaddr = nnq_set_hwaddr_v2;
+	ndhal->ndhal_nq.nnq_hw_disable = nnq_hw_disable_v2;
 	ndhal->ndhal_nq.nnq_get_nq_queue_count = nnq_get_nq_queue_count_v2;
 	ndhal->ndhal_nq.nnq_get_nq_h2d_id = nnq_get_nq_h2d_id_v2;
 	ndhal->ndhal_nq.nnq_get_h2d_id = nnq_get_h2d_id_v2;
@@ -1693,8 +1707,9 @@ int ndhal_register_funcs_v2(void) {
 	ndhal->ndhal_ndmar.ndmar_is_nx_ring = ndmar_is_nx_ring_v2;
 	ndhal->ndhal_ndmar.ndmar_quiesce_queues = ndmar_quiesce_queues_v2;
 	ndhal->ndhal_fw_io.new_readless_read_min_api_version = U32_MAX;
+	ndhal->ndhal_fw_io.max_misc_ram_version = 0;
+	ndhal->ndhal_fw_io.get_num_host_iatu_regions_min_api_version = U32_MAX;
 	ndhal->ndhal_fw_io.fw_io_topology = fw_io_topology_v2;
-	ndhal->ndhal_fw_io.fw_io_register_readless_read_region = fw_io_register_readless_read_region_v2;
 	ndhal->ndhal_fw_io.fw_io_read_csr_array = fw_io_read_csr_array_v2;
 	ndhal->ndhal_fw_io.fw_io_execute_request = fw_io_execute_request_v2;
 	ndhal->ndhal_fw_io.fw_io_post_metric = fw_io_post_metric_v2;

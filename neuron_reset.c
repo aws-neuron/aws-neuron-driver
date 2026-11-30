@@ -81,6 +81,7 @@ static int nr_reset_thread_fn(void *arg)
 		volatile struct neuron_reset_request *first_request = NULL;
 		volatile struct neuron_reset_request *last_request = NULL;
 		volatile struct neuron_reset_request *request_iter = NULL;
+		struct fw_io_ctx *fw_ctx = NULL;
 		uint32_t nc_map = 0;
 		int coal_cnt = 0;
 		enum neuron_reset_state state;
@@ -118,11 +119,19 @@ static int nr_reset_thread_fn(void *arg)
 																		 (nc_map == NEURON_NC_MAP_DEVICE) ? "device" : "TPB", 
 																 		 request_iter->request_id);)
 
+		// no nc gets an h2t ring on another nc's engine while this reset runs: whether that engine is
+		// reset is decided in ndmar_close_ncs() from the rings on it
+		mutex_lock(&nd->h2t_reset_lock);
 		ndmar_close_ncs(nd, nc_map);
+
+		// block fw_io commands until reset is done, firmware can't process them
+		fw_ctx = (struct fw_io_ctx *)nd->fw_io_ctx;
+		mutex_lock(&fw_ctx->lock);
 
 		ret = ndhal->ndhal_reset.nr_initiate_reset(nd, nc_map);
 		if (ret) {
 			char *reason = (ret == -EINTR) ? "interrupted by driver unload\n" : "failed\n";
+			mutex_unlock(&fw_ctx->lock);
 			nr_call_post_reset_config(nd, nc_map, false);
 			ITER_COAL_REQS(request_iter, first_request, last_request,
 				pr_info("nd%d: reset request %u %s\n", nd->device_index, request_iter->request_id, reason);)
@@ -132,6 +141,7 @@ static int nr_reset_thread_fn(void *arg)
 			// If the reset was successfully initiated the 
 			// response we get back is a pass/fail and we don't need to retry.
 			ret = ndhal->ndhal_reset.nr_wait_for_reset_completion(nd);
+			mutex_unlock(&fw_ctx->lock);
 			if (ret  || _ntest_trigger(NEURON_TEST_TRIGGER_RST_FAILURE, nd->device_index)) {
 				nr_call_post_reset_config(nd, nc_map, false);
 				ITER_COAL_REQS(request_iter, first_request, last_request,
@@ -160,6 +170,7 @@ static int nr_reset_thread_fn(void *arg)
 				}
 			}
 		}
+		mutex_unlock(&nd->h2t_reset_lock);
 		nd->nr.reset_end_time = get_jiffies_64();
 		mutex_lock(&nd->nr.nr_lock);
 		// delete from pending list
@@ -176,6 +187,8 @@ static int nr_reset_thread_fn(void *arg)
 			// the request to the completion queue, since waiters will be polling device state instead
 			if (state == NEURON_RESET_STATE_COMPLETED) {
 				neuron_ham_throttle_init(nd);
+				// the reset dropped the acked version. Flag it for the metrics thread before READY.
+				nd->misc_ram_version_stale = true;
 				nd->device_state = NEURON_DEVICE_STATE_READY;
 			} else {
 				nd->device_state = NEURON_DEVICE_STATE_INVALID;
@@ -263,13 +276,16 @@ static volatile struct neuron_reset_request *nr_find_req(struct neuron_device *n
 int nr_start_ncs(struct neuron_device *nd, uint32_t nc_map, uint32_t request_id)
 {
 	int nc_idx;
+	struct neuron_reset_request *req;
 	if (no_reset) {
 		// if we are in no-reset mode, we want to skip the device reset, 
 		// perform the driver's reset related activities, then return so
 		// that outside of not resetting HW, everything  else will look natural.
 		//
+		mutex_lock(&nd->h2t_reset_lock);
 		ndmar_close_ncs(nd, nc_map);
 		ndmar_init_ncs(nd, nc_map);
+		mutex_unlock(&nd->h2t_reset_lock);
 		nr_call_post_reset_config(nd, nc_map, true);
 		if (request_id == NEURON_RESET_REQUEST_ALL) {
 			neuron_ham_throttle_init(nd);
@@ -284,6 +300,12 @@ int nr_start_ncs(struct neuron_device *nd, uint32_t nc_map, uint32_t request_id)
 		mutex_unlock(&nd->nr.nr_lock);
 		return -EALREADY;
 	}
+	req = (struct neuron_reset_request *)kmalloc(sizeof(struct neuron_reset_request), GFP_KERNEL);
+	if (!req) {
+		pr_err("Failed to allocate memory for reset request %u for nd %u", request_id, nd->device_index);
+		mutex_unlock(&nd->nr.nr_lock);
+		return -ENOMEM;
+	}
 	if (request_id == NEURON_RESET_REQUEST_ALL) {
 		nd->device_state = NEURON_DEVICE_STATE_RESET;
 	}
@@ -297,12 +319,6 @@ int nr_start_ncs(struct neuron_device *nd, uint32_t nc_map, uint32_t request_id)
 
 			nsysfsmetric_inc_reset_req_count(nd, nc_idx);
 		}
-	}
-	struct neuron_reset_request *req = (struct neuron_reset_request *)kmalloc(sizeof(struct neuron_reset_request), GFP_KERNEL);
-	if (!req) {
-		pr_err("Failed to allocate memory for reset request %u for nd %u", request_id, nd->device_index);
-		mutex_unlock(&nd->nr.nr_lock);
-		return -ENOMEM;
 	}
 	req->request_id = request_id;
 	req->nc_map = nc_map;

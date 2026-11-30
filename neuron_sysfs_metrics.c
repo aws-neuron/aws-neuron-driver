@@ -18,6 +18,7 @@
 #include "neuron_dhal.h"
 #include "neuron_power.h"
 #include "neuron_ham_throttle.h"
+#include "neuron_fw_metrics.h"
 #include "share/neuron_driver_shared.h"
 #include "neuron_cdev.h"
 
@@ -156,14 +157,25 @@ static const nsysfsmetric_attr_info_t arch_info_attrs_info_tbl[] = {
 };
 static const int arch_info_attrs_info_tbl_cnt = sizeof(arch_info_attrs_info_tbl) / sizeof(nsysfsmetric_attr_info_t);
 
+// health_status/ecc_counters/, and stats/hardware/ for backwards compatibility
+#define ECC_ATTRS_INFO \
+    ATTR_INFO("sram_ecc_corrected", NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_COUNTER_ECC_SRAM_CORRECTED), OTHER), \
+    ATTR_INFO("sram_ecc_uncorrected", NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_COUNTER_ECC_SRAM_UNCORRECTED), OTHER), \
+    ATTR_INFO("mem_ecc_corrected",  NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_COUNTER_ECC_HBM_CORRECTED),  OTHER), \
+    ATTR_INFO("mem_ecc_uncorrected",  NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_COUNTER_ECC_HBM_UNCORRECTED),  OTHER), \
+    ATTR_INFO("mem_ecc_repairable_uncorrected",  NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_COUNTER_ECC_REPAIRABLE_HBM_UNCORRECTED),  OTHER)
+
 static const nsysfsmetric_attr_info_t ecc_attrs_info_tbl[] = {
-    ATTR_INFO("sram_ecc_corrected", NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_COUNTER_ECC_SRAM_CORRECTED), OTHER),
-    ATTR_INFO("sram_ecc_uncorrected", NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_COUNTER_ECC_SRAM_UNCORRECTED), OTHER),
-    ATTR_INFO("mem_ecc_corrected",  NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_COUNTER_ECC_HBM_CORRECTED),  OTHER),
-    ATTR_INFO("mem_ecc_uncorrected",  NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_COUNTER_ECC_HBM_UNCORRECTED),  OTHER),
-    ATTR_INFO("mem_ecc_repairable_uncorrected",  NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_COUNTER_ECC_REPAIRABLE_HBM_UNCORRECTED),  OTHER),
+    ECC_ATTRS_INFO,
 };
 static const int ecc_attrs_info_tbl_cnt = sizeof(ecc_attrs_info_tbl) / sizeof(nsysfsmetric_attr_info_t);
+
+// stats/hardware/: the ECC counters, then the metrics from the firmware layout
+static const nsysfsmetric_attr_info_t hardware_attrs_info_tbl[] = {
+    ECC_ATTRS_INFO,
+    ATTR_INFO("temperature", NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_OTHER_TEMPERATURE), OTHER),
+};
+static const int hardware_attrs_info_tbl_cnt = sizeof(hardware_attrs_info_tbl) / sizeof(nsysfsmetric_attr_info_t);
 
 struct health_status_reg_map {
     enum health_status_cache_slot slot;
@@ -194,11 +206,13 @@ static const struct healthcheck_status_field healthcheck_status_fields[] = {
     { 10, 0x1, "link_interserver" },
     { 11, 0x1, "link_switch" },
     { 12, 0x1, "fabric_error" },
+    { 13, 0x1, "dma_abort" },
 };
 static const int healthcheck_status_fields_cnt = sizeof(healthcheck_status_fields) / sizeof(healthcheck_status_fields[0]);
 
 static const nsysfsmetric_attr_info_t health_status_attrs_info_tbl[] = {
     ATTR_INFO("unhealthy_components",          NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_HEALTH_STATUS_OVERALL_HEALTH),           CACHED_VALUES),
+    ATTR_INFO("unhealthy_components_raw",      NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_HEALTH_STATUS_OVERALL_HEALTH_RAW),       CACHED_VALUES),
     ATTR_INFO("healthcheck_heartbeat",         NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_HEALTH_STATUS_HEARTBEAT),                CACHED_VALUES),
     ATTR_INFO("hw_error_event",                NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_HEALTH_STATUS_HW_ERROR_EVENT),           CACHED_VALUES),
 };
@@ -432,6 +446,28 @@ static ssize_t nsysfsmetric_show_nrt_peak_metrics(struct nsysfsmetric_metrics *s
     return len;
 }
 
+// One line per die, percent of the normalized range (0 = 50C, 100 = 105C).
+// -EOPNOTSUPP if the driver doesn't read the layout or the firmware predates it, -ENODATA until firmware is alive
+// and every die has a reading.
+static ssize_t nsysfsmetric_show_chip_temp(struct neuron_device *nd, char *buf)
+{
+    unsigned dice = min_t(unsigned, ndhal->ndhal_address_map.dice_per_device, FW_METRICS_MAX_DIES);
+    struct fw_metrics_snapshot fwm;
+    ssize_t len = 0;
+    unsigned die;
+
+    if (!fw_layout_supported(nd))
+        return -EOPNOTSUPP;
+    fw_metrics_get(nd, &fwm);
+    for (die = 0; die < dice; die++) {
+        if (!fwm.present.chip_temp[die])
+            return -ENODATA;
+    }
+    for (die = 0; die < dice; die++)
+        len += scnprintf(buf + len, PAGE_SIZE - len, "%u\n", DIV_ROUND_CLOSEST(fwm.chip_temp[die] * 100u, 255u));
+    return len;
+}
+
 static ssize_t nsysfsmetric_show_nrt_other_metrics(struct nsysfsmetric_metrics *sysfs_metrics,
                                                 struct metric_attribute *attr,
                                                 char *buf)
@@ -535,7 +571,10 @@ static ssize_t nsysfsmetric_show_nrt_other_metrics(struct nsysfsmetric_metrics *
     } else if (attr->metric_id == NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_OTHER_HAM_THROTTLE)) {
         struct neuron_device *nd = sysfs_metrics->nd;
 
-        char buffer[256];
+        // Periodic notifications + attribution (currently FW sends 8 ranked sources) is 
+        // ~402 bytes worst case. Allocating 512 bytes. Will need to bump if FW sends more
+        // ranks for arb_won data.
+        char buffer[512];
         neuron_ham_throttle_format(nd, attr->nc_id, buffer, sizeof(buffer));
         len = nsysfsmetric_sysfs_emit(buf, "%s", buffer);
     } else if (attr->metric_id == NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_OTHER_CONNECTED_DEVICES)) {
@@ -580,6 +619,8 @@ static ssize_t nsysfsmetric_show_nrt_other_metrics(struct nsysfsmetric_metrics *
             len = nsysfsmetric_sysfs_emit(buf, "%u\n", fw_build);
     } else if (attr->metric_id == NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_OTHER_RESET)) {
         len = nsysfsmetric_sysfs_emit(buf, "%d\n", sysfs_metrics->nd->device_state);
+    } else if (attr->metric_id == NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_OTHER_TEMPERATURE)) {
+        len = nsysfsmetric_show_chip_temp(sysfs_metrics->nd, buf);
     } else {
 		pr_err("cannot show sysfs metrics for nc_id=%d, metric_id=%d of attr_type OTHER \n", attr->nc_id, attr->metric_id);
 	}
@@ -617,6 +658,14 @@ static ssize_t nsysfsmetric_show_cached_values_metrics(struct nsysfsmetric_metri
 
             return nsysfsmetric_sysfs_emit(buf, "%s\n", tmp);
         }
+
+        // The whole reg 1 word, including bits unhealthy_components has no name for
+        case NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_HEALTH_STATUS_OVERALL_HEALTH_RAW):
+            if (READ_ONCE(sysfs_metrics->health_check_regs_read_failed))
+                return nsysfsmetric_sysfs_emit(buf, "device_unreachable\n");
+
+            value = READ_ONCE(sysfs_metrics->cached_health_regs[HEALTH_STATUS_SLOT_HEALTH_STATUS_CHECK]);
+            return nsysfsmetric_sysfs_emit(buf, "0x%08x\n", value);
 
         case NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_HEALTH_STATUS_HEARTBEAT):
             if (READ_ONCE(sysfs_metrics->health_check_regs_read_failed))
@@ -1031,84 +1080,12 @@ static int nsysfsmetric_init_and_add_nc_default_nodes(struct neuron_device *nd, 
     return ret;
 }
 
-static int nsysfsmetric_find_attr(int metric_id, struct nsysfsmetric_node *node)
-{
-    int i = 0;
-    struct attribute *attr = node->attr_group->attrs[0];
-
-    while (attr) {
-        struct metric_attribute *metric_attr = container_of(attr, struct metric_attribute, attr);
-        if (metric_attr->metric_id == metric_id) {
-            pr_err("attribute with metric_id=%d already exists\n", metric_id);
-            return -1;
-        }
-        attr = node->attr_group->attrs[++i];
-    }
-
-    return 0;
-}
-
-static int nsysfsmetric_find_node(int metric_id, struct nsysfsmetric_node *parent_node)
-{
-    int ret;
-    int i;
-
-    for (i = 0; i < parent_node->child_node_num; i++) {
-        struct nsysfsmetric_node *node = parent_node->child_nodes[i];
-        ret = nsysfsmetric_find_attr(metric_id, node);
-        if (ret) {
-            pr_err("node with attribute of metric_id=%d already exists\n", metric_id);
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static int nsysfsmetric_init_and_add_one_dynamic_counter_node(struct nsysfsmetric_metrics *sysfs_metrics,
-                                                              struct nsysfsmetric_node *parent_node,
-                                                              int metric_id,
-                                                              int nc_id)
-{
-    int ret;
-
-    if (MAX_CHILD_NODES_NUM <= parent_node->child_node_num) {
-        pr_err("failed to dynamically add the sysfs_metric node with metric_id=%d. Not enough sysfs_metric storage.\n", metric_id);
-        return -1;
-    }
-
-    mutex_lock(&parent_node->lock);
-
-    // dedupe by metric_id
-    ret = nsysfsmetric_find_node(metric_id, parent_node);
-    if (ret) {
-        pr_err("can't add the dynamic node with metric_id=%d. Attr with the same metric_id already exists\n", metric_id);
-        ret = 0;
-        goto done;
-    }
-
-    // add the new dynamic counter node
-    char node_name[16];
-    snprintf(node_name, sizeof(node_name), "new_metric_%d", metric_id);
-    nsysfsmetric_attr_info_t counter_attr_tbl[2] = COUNTER_ATTR_INFO_TBL(metric_id);
-    struct nsysfsmetric_node *new_node = nsysfsmetric_init_and_add_one_node(sysfs_metrics, parent_node, node_name, false, nc_id, 2, counter_attr_tbl);
-    if (!new_node) {
-        pr_err("can't add the dynamic node with metric_id=%d. Failed to init and add the new node\n", metric_id);
-        ret = -1;
-        goto done;
-    }
-
-done:
-    mutex_unlock(&parent_node->lock);
-    return ret;
-}
-
 static int nsysfsmetric_init_and_add_root_node(struct nsysfsmetric_metrics *metrics, struct kobject *nd_kobj)
 {
     metrics->root.kobj = *nd_kobj;
     metrics->root.is_root = true;
     metrics->root.child_node_num = 0;
     mutex_init(&metrics->root.lock);
-    metrics->bitmap = 0;
 
     memset(metrics->nrt_metrics, 0, MAX_METRIC_ID * MAX_NC_PER_DEVICE * sizeof(struct nsysfsmetric_counter));
     memset(metrics->nrt_nd_metrics, 0, MAX_METRIC_ID * sizeof(struct nsysfsmetric_counter));
@@ -1231,10 +1208,13 @@ int nsysfsmetric_register(struct neuron_device *nd, struct kobject *neuron_devic
         pr_err("failed to add memory usage categories (code, misc, tensors, constants, and scratchpad) under memory_usage/host_mem\n");
         return ret;
     }
-    // neuron{0, 1, ...}/stats/hardware/{sram_ecc_uncorrected, mem_ecc_uncorrected}
+    // neuron{0, 1, ...}/stats/hardware/{sram_ecc_uncorrected, mem_ecc_uncorrected, ..., temperature}
+    // archs that never publish the firmware layout get the ECC counters only
+    bool fw_layout = fw_layout_arch_supported();
     struct nsysfsmetric_node *hardware_node =
             nsysfsmetric_init_and_add_one_node(metrics, stats_node, "hardware", false, -1,
-                                               ecc_attrs_info_tbl_cnt, ecc_attrs_info_tbl);
+                                               fw_layout ? hardware_attrs_info_tbl_cnt : ecc_attrs_info_tbl_cnt,
+                                               fw_layout ? hardware_attrs_info_tbl : ecc_attrs_info_tbl);
     if (!hardware_node) {
         pr_err("failed to add hardware node under stats\n");
         return -1;
@@ -1384,35 +1364,6 @@ int nsysfsmetric_add_health_status_nodes(struct nsysfsmetric_metrics *metrics, s
         return -1;
     }
     return 0;
-}
-
-int nsysfsmetric_init_and_add_dynamic_counter_nodes(struct neuron_device *nd, uint64_t ds_val)
-{
-    int ret = 0;
-    int metric_id = 0;
-    int nc_id;
-
-    struct nsysfsmetric_metrics *metrics = &nd->sysfs_metrics;
-    nd->sysfs_metrics.bitmap |= ds_val;
-
-    while (metrics->bitmap != 0) {
-        if (metrics->bitmap & 1) {
-            for (nc_id = 0; nc_id < ndhal->ndhal_address_map.nc_per_device; nc_id++) {
-                if (((1 << nc_id) & ndhal->ndhal_address_map.dev_nc_map) == 0) {
-                    continue;
-                }
-                ret = nsysfsmetric_init_and_add_one_dynamic_counter_node(metrics, metrics->dynamic_metrics_dirs[nc_id], metric_id, nc_id);
-                if (ret) {
-                    pr_err("failed to add a new dynamic metric, where metric_id=%d, nd=%d, nc=%d\n", metric_id, nd->device_index, nc_id);
-                    return ret;
-                }
-            }
-        }
-        metrics->bitmap >>= 1;
-        metric_id++;
-    }
-
-    return ret;
 }
 
 void nsysfsmetric_inc_counter(struct neuron_device *nd, int metric_id_category, int id, int nc_id, u64 delta, bool acquire_lock)

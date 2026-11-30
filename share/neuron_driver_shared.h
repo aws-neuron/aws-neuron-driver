@@ -31,6 +31,7 @@ enum neuron_driver_feature_flag {
 	NEURON_DRIVER_FEATURE_DMABUF_V2       = 1ull << 16, // dma-buf bug fixes
 	NEURON_DRIVER_FEATURE_ASYNC_MC2MC     = 1ull << 17, // async MC to MC support plus Read After Write (RAW) support
 	NEURON_DRIVER_FEATURE_H2D_DMA_NQ_NC_ID = 1ull << 18, // notification init ioctls carry the owning physical NC in engine_index for H2D NQs
+	NEURON_DRIVER_FEATURE_H2T_ENG_IDX     = 1ull << 19, // NEURON_IOCTL_H2T_DMA_ALLOC_QUEUES_V2 (h2t dma engine index for copy queues)
 	NEURON_DRIVER_FEATURE_ASYNC_IO_SUPPORTED = NEURON_DRIVER_FEATURE_ASYNC_MC2MC, // async IO fully supported. Requires, async RW, async completion,
 	                                                                              // async desc execute, and async mc to mc (copy). MC2MC is last
 	                                                                              // feature before full async IO support. Just alias that flag.
@@ -124,6 +125,7 @@ enum neuron_dma_h2t_ctx_handle_type {
  * H2T DMA Default Queue id
  */
 #define NEURON_DMA_H2T_DEFAULT_QID (-1)
+#define NEURON_DMA_H2T_ENG_IDX_DEFAULT (-1) // h2t_eng_idx value that selects the nc's default h2t engine
 
 /*
  * NOTE: In runtime version 5, this enum was passed in as a bool instead -

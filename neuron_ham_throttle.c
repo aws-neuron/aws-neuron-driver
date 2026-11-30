@@ -10,14 +10,17 @@
  * HAM throttle notifications. FW enables periodic mode on the HAM;
  * this module handles the Neuron-side queue setup and routing.
  *
- * The parsed per-NC state is exposed to userspace through the
- * neuron_sysfs_metrics framework (neuron_core{N}/stats/ham_throttle/throttle).
+ * The parsed per-NC state, along with the HAM throttle source attribution FW
+ * publishes in the firmware HBM layout, is exposed to userspace through the
+ * neuron_sysfs_metrics framework (neuron_core{N}/stats/hardware/ham_throttle/throttle).
  */
 
 #define pr_fmt(fmt) "%s:%s: " fmt, KBUILD_MODNAME, __func__
 
 #include <linux/kernel.h>
 #include <linux/pci.h>
+#include <linux/errno.h>
+#include <linux/delay.h>
 
 #include "neuron_ham_throttle.h"
 #include "neuron_device.h"
@@ -26,6 +29,7 @@
 #include "neuron_nq.h"
 #include "neuron_mempool.h"
 #include "neuron_reg_access.h"
+#include "neuron_fw_metrics.h"
 #include "v3/notific.h"
 
 #define HAM_PERIODIC_NQ_SLOT 9
@@ -128,6 +132,86 @@ static bool ham_throttle_select_next(const u32 *buf_words, u64 prev_ts, int prev
 	return true;
 }
 
+#define HAM_ARB_RATIO_MAX        4095
+#define HAM_ARB_MON_COUNT        14
+
+// Arch specific monitor names
+// Monitor index 0-3 = HW UM 0-3, 4 = SW 0, 5 = SW 1, 6-13 = GPIO 0-7
+static const char *const ham_cause_v3[HAM_ARB_MON_COUNT] = {
+	"activity_0", "activity_1", "activity_2", "activity_3",
+	"power_0", "temp_0", "unknown_30", "power_1",
+	"power_2", "temp_1", "unknown_34", "unknown_35",
+	"power_3", "power_4",
+};
+static const char *const ham_cause_v4[HAM_ARB_MON_COUNT] = {
+	"activity_0", "activity_1", "activity_2", "activity_3",
+	"power_0", "temp_0", "unknown_30", "unknown_31",
+	"power_1", "temp_1", "unknown_34", "unknown_35",
+	"power_2", "power_3",
+};
+
+static const char *ham_arb_monitor_name(u8 idx)
+{
+	const char *const *tbl;
+
+	if (idx >= HAM_ARB_MON_COUNT)
+		return "unknown";
+	switch (narch_get_arch()) {
+	case NEURON_ARCH_V3: tbl = ham_cause_v3; break;
+	case NEURON_ARCH_V4: tbl = ham_cause_v4; break;
+	default:             return "unknown";
+	}
+	return tbl[idx];
+}
+
+static inline u32 ham_arb_pct(u16 ratio)
+{
+	return ((u32)ratio * 100) / HAM_ARB_RATIO_MAX;
+}
+
+/**
+ * ham_attr_format_into() - append this NC's HAM throttle source attribution.
+ *
+ * FW periodically writes per-TPB HAM arbitration data into the firmware HBM
+ * layout, ranking the throttle sources by arb_won share. The layout reader
+ * (neuron_fw_layout.c) decodes it into nd->fw_metrics; this formats one NC's
+ * ranked source list.
+ *
+ * @return: number of bytes appended, or -ENODATA if no attribution is available
+ */
+static ssize_t ham_attr_format_into(struct neuron_device *nd, int nc_id,
+				    char *buf, size_t off, size_t size)
+{
+	struct fw_metrics_snapshot snap;
+	const struct fw_metrics_ham_arb *ham;
+	size_t start = off;
+	u32 r;
+
+	if (nc_id < 0 || nc_id >= FW_METRICS_MAX_TPBS)
+		return -ENODATA;
+
+	fw_metrics_get(nd, &snap);
+	// Absent until FW is alive and the layout is valid, e.g. for a few
+	// seconds after any device or TPB reset while FW rebuilds the layout
+	if (!snap.present.ham_arb[nc_id])
+		return -ENODATA;
+	ham = &snap.ham_arb[nc_id];
+
+	off += scnprintf(buf + off, size - off, "\nattr ts=0x%08x\n", ham->timestamp_hi);
+
+	// Ranked by arb_won in descending order
+	for (r = 0; r < FW_METRICS_HAM_MONITORS; r++) {
+		const struct fw_metrics_ham_monitor *m = &ham->monitors[r];
+
+		off += scnprintf(buf + off, size - off, "rank%2u=%-10s %3u%% (%u/%d)",
+				 r + 1, ham_arb_monitor_name(m->monitor),
+				 ham_arb_pct(m->share), m->share, HAM_ARB_RATIO_MAX);
+		off += scnprintf(buf + off, size - off, "%s", (r & 1) ? "\n" : "  ");
+	}
+
+	return off - start;
+}
+
 ssize_t neuron_ham_throttle_format(struct neuron_device *nd, int nc_id, char *buf, size_t len)
 {
 	struct mem_chunk *mc;
@@ -139,6 +223,8 @@ ssize_t neuron_ham_throttle_format(struct neuron_device *nd, int nc_id, char *bu
 	u64 first_ts = 0, last_ts = 0;
 	u32 mean_sum = 0;
 	u8 min_of_min = 255, max_of_max = 0, mean_of_mean;
+	size_t off;
+	ssize_t attr_len;
 
 	if (nc_id < 0 || nc_id >= MAX_NC_PER_DEVICE)
 		return scnprintf(buf, len, "invalid nc\n");
@@ -176,13 +262,23 @@ ssize_t neuron_ham_throttle_format(struct neuron_device *nd, int nc_id, char *bu
 
 	mean_of_mean = mean_sum / count;
 
-	return scnprintf(buf, len,
-			 "entries=%u mean=%u/255(%d%%) max=%u/255(%d%%) min=%u/255(%d%%) first_ts=%llu last_ts=%llu\n",
-			 count,
-			 mean_of_mean, (mean_of_mean * 100) / 255,
-			 max_of_max, (max_of_max * 100) / 255,
-			 min_of_min, (min_of_min * 100) / 255,
-			 first_ts, last_ts);
+	off = scnprintf(buf, len,
+			"entries=%u mean=%u/255(%d%%) max=%u/255(%d%%) min=%u/255(%d%%) first_ts=0x%016llx last_ts=0x%016llx\n",
+			count,
+			mean_of_mean, (mean_of_mean * 100) / 255,
+			max_of_max, (max_of_max * 100) / 255,
+			min_of_min, (min_of_min * 100) / 255,
+			first_ts, last_ts);
+
+	attr_len = ham_attr_format_into(nd, nc_id, buf, off, len);
+	if (attr_len < 0) {
+		off += scnprintf(buf + off, len - off, "\nSource attribution unavailable\n");
+	}
+	else {
+		off += attr_len;
+	}
+
+	return off;
 }
 
 ssize_t neuron_ham_throttle_set_aggregate_count(struct neuron_device *nd, int nc_id,
@@ -354,14 +450,28 @@ int neuron_ham_throttle_init(struct neuron_device *nd)
 void neuron_ham_throttle_destroy(struct neuron_device *nd)
 {
 	u8 nc_id;
+	bool halted = false;
 
 	for (nc_id = 0; nc_id < ndhal->ndhal_address_map.nc_per_device; nc_id++) {
 		if (((1 << nc_id) & ndhal->ndhal_address_map.dev_nc_map) == 0)
 			continue;
 
 		if (nd->ham_throttle.periodic_mc[nc_id]) {
+			ndhal->ndhal_nq.nnq_hw_disable(nd, nc_id, HAM_PERIODIC_NQ_SLOT,
+						       NQ_TYPE_THROTTLE);
+			halted = true;
+		}
+	}
+
+	// wait for disabled notific queues to drain before clearing their rings and
+	// freeing the host buffers, as nnq_destroy_nc() does
+	if (halted)
+		msleep(1);
+
+	for (nc_id = 0; nc_id < ndhal->ndhal_address_map.nc_per_device; nc_id++) {
+		if (nd->ham_throttle.periodic_mc[nc_id]) {
 			ndhal->ndhal_nq.nnq_set_hwaddr(nd, nc_id, HAM_PERIODIC_NQ_SLOT,
-							NQ_TYPE_THROTTLE, 0, 0);
+						       NQ_TYPE_THROTTLE, 0, 0);
 			mc_free(&nd->ham_throttle.periodic_mc[nc_id]);
 		}
 	}

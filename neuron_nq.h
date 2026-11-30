@@ -69,6 +69,12 @@ static inline u32 notific_read_nq_enable(void __iomem *base)
 	return value;
 }
 
+/* Clear one queue's enable bit, leaving the block's other queues as they are. */
+static inline void notific_disable_nq(void __iomem *base, u8 queue)
+{
+	notific_write_nq_enable(base, notific_read_nq_enable(base) & ~(1U << queue));
+}
+
 #define NOTIFIC_NQ_HEAD_OFFSET 0x10c
 
 /**

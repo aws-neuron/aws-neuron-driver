@@ -16,7 +16,6 @@
 #include "../neuron_core.h"
 #include "../neuron_dma.h"
 #include "../neuron_fw_io.h"
-#include "../neuron_fw_layout.h"
 #include "../neuron_pci.h"
 #include "../neuron_trace.h"
 #include "../neuron_cdev.h"
@@ -24,7 +23,6 @@
 #include "../neuron_ring.h"
 #include "../neuron_mempool.h"
 #include "neuron_pelect.h"
-#include "neuron_fw_metrics.h"
 
 extern int dev_nc_map;
 extern int reset_top_dma;
@@ -265,10 +263,11 @@ static int narch_platform_ready_v3(struct neuron_device *nd,  enum neuron_platfo
     uint8_t cc_top_bv = (reset_unit_index_bv >> 24) & 0xFU; // Note: 4b here instead of 8b
  *
  */
-static void nr_get_tpb_reset_map(uint32_t nc_map, uint32_t *tpb_reset_map_lo, uint32_t *tpb_reset_map_hi)
+static void nr_get_tpb_reset_map(struct neuron_device *nd, uint32_t nc_map, uint32_t *tpb_reset_map_lo, uint32_t *tpb_reset_map_hi)
 {
 	int i;
 	uint32_t seng_mask;
+	uint32_t eng_id;
 
 	// Build the tpb reset map if we are not performing a device reset
 	if (nc_map != NEURON_NC_MAP_DEVICE) {
@@ -281,13 +280,19 @@ static void nr_get_tpb_reset_map(uint32_t nc_map, uint32_t *tpb_reset_map_lo, ui
 			}
 		}
 
-		// Reset top DMA only if both NCs in SENG are being reset
+		// Reset top DMA only if both NCs in SENG are being reset and no other NC has a ring on it
 		if (reset_top_dma) {
 			for (i = 0; i < V3_SENG_PER_DEVICE; i++) {
 				seng_mask = ((1 << V3_NC_PER_SENG) - 1) << (i * V3_NC_PER_SENG);
-				if ((nc_map & seng_mask) == seng_mask) {
-					*tpb_reset_map_hi |= (1 << i);
+				if ((nc_map & seng_mask) != seng_mask)
+					continue;
+				eng_id = ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, i * V3_NC_PER_SENG);
+				if (nd->ndma_engine[eng_id].h2t_skip_reset) {
+					pr_info("nd%02d: top DMA %u not reset: an nc outside the reset has a ring on it\n",
+						nd->device_index, eng_id);
+					continue;
 				}
+				*tpb_reset_map_hi |= (1 << i);
 			}
 		}
 	}
@@ -306,7 +311,7 @@ static int nr_initiate_reset_v3(struct neuron_device *nd, uint32_t nc_map)
 	if (no_reset)
 		return 0;
 
-	nr_get_tpb_reset_map(nc_map, &tpb_reset_map_lo, &tpb_reset_map_hi);
+	nr_get_tpb_reset_map(nd, nc_map, &tpb_reset_map_lo, &tpb_reset_map_hi);
 
 	ret = nr_initiate_reset_via_fw(nd, nc_map, tpb_reset_map_lo, tpb_reset_map_hi);
 	if (ret)
@@ -325,7 +330,7 @@ static int nr_initiate_reset_v3_qemu(struct neuron_device *nd, uint32_t nc_map)
 		return 0;
 
 	if (nc_map != NEURON_NC_MAP_DEVICE) {
-		nr_get_tpb_reset_map(nc_map, &tpb_reset_map_lo, &tpb_reset_map_hi);
+		nr_get_tpb_reset_map(nd, nc_map, &tpb_reset_map_lo, &tpb_reset_map_hi);
 		reset_val = tpb_reset_map_lo;
 	}
 	addr = nd->npdev.bar0 + V3_PCIE_BAR0_APB_IO_0_OFFSET + V3_APB_IO_0_USER_SE_0_RESERVED2_RELBASE + 0x10;
@@ -394,6 +399,39 @@ static int nr_wait_for_reset_completion_v3_emu(struct neuron_device *nd)
 }
 
 /**
+ * nr_check_secure_mode_v3() - mark secure mode enabled if firmware already has host iATU regions programmed
+ *
+ * The host iATU regions can outlive the driver's own state, e.g. across a driver
+ * reload. If firmware reports any programmed, H2T transfers must use buffered io.
+ *
+ * @param nd - Neuron device
+ */
+static void nr_check_secure_mode_v3(struct neuron_device *nd)
+{
+	u8 num_regions;
+	int ret;
+
+	ret = fw_io_get_num_host_iatu_regions(nd->fw_io_ctx, &num_regions);
+	if (ret == -ENOTSUPP) {
+		pr_info_once("firmware predates the host iATU region query, secure mode state unknown\n");
+		return;
+	}
+	if (ret) {
+		pr_warn("nd%02d: could not query host iATU regions from firmware (%d), secure mode state unknown\n",
+			nd->device_index, ret);
+		return;
+	}
+	if (num_regions == 0) {
+		pr_info("nd%02d: firmware has no host iATU regions programmed, secure mode disabled\n", nd->device_index);
+		return;
+	}
+
+	WRITE_ONCE(nd->secure_mode.enabled, true);
+	pr_info("nd%02d: firmware has %u host iATU regions programmed, secure mode enabled\n",
+		nd->device_index, num_regions);
+}
+
+/**
  * nr_post_reset_config() - perform and post reset configuration needed
  *
  * @param nd - Neuron device which will be reset by the thread.
@@ -406,15 +444,13 @@ static int nr_post_reset_config_v3(struct neuron_device *nd, bool reset_successf
 			ndhal->ndhal_perf.perf_update_hbm_7200_supported(nd);
 		}
 		ndhal->ndhal_fw_io.fw_io_cache_bar_info(nd);
+		if (mpset_has_neuron_rsvd_host_region()) {
+			nr_check_secure_mode_v3(nd);
+		}
 	} else {
 		nd->supports_hbm_7200 = 0;
 	}
 	nd->current_perf_profile = 0;
-
-	// firmware is back up (or, in no-reset mode, was never down): have the
-	// HBM layout reader negotiate on its next poll
-	if (reset_successful)
-		fw_layout_request_renegotiate(nd);
 
 	if (ndhal->ndhal_arch.platform->type == NEURON_PLATFORM_TYPE_STD) {
 		return 0;
@@ -733,6 +769,29 @@ static void nnq_set_hwaddr_v3(struct neuron_device *nd, u8 nc_id, u8 index, u32 
 	notific_write_nq_f_size(apb_base, index, size);
 }
 
+/**
+ * nnq_hw_disable() - clear a queue's enable bit
+ *
+ * Teardown disables a queue, waits for in-flight notifications to drain, and only
+ * then zeroes its base and size with nnq_set_hwaddr(). Rewriting a live queue's base
+ * resets its tail and can land a late notification at the wrong address, which
+ * matters on rmmod after a hung or killed runtime left its queues enabled.
+ */
+static void nnq_hw_disable_v3(struct neuron_device *nd, u8 nc_id, u8 index, u32 nq_type)
+{
+	void *apb_base;
+	u8 queue = index;
+
+	if (nq_type == NQ_TYPE_TRACE_DMA) {
+		apb_base = nd->npdev.bar0 + notific_get_relative_offset_sdma_v3(nc_id, index);
+		queue = 0; // one queue per DMA block, as in nnq_set_hwaddr_v3()
+	} else {
+		apb_base = nd->npdev.bar0 + notific_get_relative_offset_v3(nc_id);
+	}
+
+	notific_disable_nq(apb_base, queue);
+}
+
 
 /* Memory Pool Functions */
 /**
@@ -752,9 +811,12 @@ static void mpset_set_dram_and_mpset_info_v3(struct neuron_mempool_set *mpset, u
 	device_dram_addr[2] = V3_HBM_2_BASE;
 	device_dram_addr[3] = V3_HBM_3_BASE;
 
-	if (narch_is_qemu()) {
-		// Allow qemu setups to dynamically allocate their HBM sizes
-		const u64 msize = ndhal->ndhal_pci.dram_bar_size / 4;
+	if (dynamic_hbm_sizing) {
+		// Derive per-HBM size from the dram BAR size (see dynamic_hbm_sizing module param)
+		u64 msize = ndhal->ndhal_pci.dram_bar_size / 4;
+		if (msize > V3_HBM_ACTIVE_SIZE) {
+			msize = V3_HBM_ACTIVE_SIZE;
+		}
 		device_dram_size[0] = msize;
 		device_dram_size[1] = msize;
 		device_dram_size[2] = msize;
@@ -785,6 +847,13 @@ static void mpset_set_dram_and_mpset_info_v3(struct neuron_mempool_set *mpset, u
 
 
 /* DMA Ring Functions */
+static const uint32_t h2d_dma_eng_id_v3[V3_NUM_H2D_DMA_PER_DEVICE] = {
+	V3_D2H_0_IDX,
+	V3_H2D_0_IDX,
+	V3_D2H_1_IDX,
+	V3_H2D_1_IDX
+};
+
 /**
  * ndmar_get_h2t_eng_id()
  *          - get the host-to-device or device-to-host DMA engine ID
@@ -796,14 +865,21 @@ static void mpset_set_dram_and_mpset_info_v3(struct neuron_mempool_set *mpset, u
  */
 static uint32_t ndmar_get_h2t_eng_id_v3(struct neuron_device *nd, uint32_t nc_id)
 {
-	const uint32_t h2d_dma_eng_id[V3_NUM_H2D_DMA_PER_DEVICE] = {
-		V3_D2H_0_IDX,
-		V3_H2D_0_IDX,
-		V3_D2H_1_IDX,
-		V3_H2D_1_IDX
-		};
 	const uint32_t seng_id = nc_id / V3_NC_PER_SENG;
-	return h2d_dma_eng_id[seng_id];
+	return h2d_dma_eng_id_v3[seng_id];
+}
+
+/**
+ * ndmar_h2t_eng_idx_to_id() - map a caller supplied h2t engine index to a DMA engine id
+ *
+ * @param eng_idx: h2t engine index, [0, V3_NUM_H2D_DMA_PER_DEVICE)
+ * Return DMA engine id, or -EINVAL if eng_idx is out of range
+ */
+static int ndmar_h2t_eng_idx_to_id_v3(int eng_idx)
+{
+	if (eng_idx < 0 || eng_idx >= V3_NUM_H2D_DMA_PER_DEVICE)
+		return -EINVAL;
+	return h2d_dma_eng_id_v3[eng_idx];
 }
 
 /**
@@ -1010,24 +1086,6 @@ static int fw_io_topology_v3(struct fw_io_ctx *ctx, int pdev_index, int device_i
 }
 
 /**
- * fw_io_register_readless_read_region() - Register readless read BAR regions
- *
- * @param ctx: FWIO context
- *
- * @return int: 0 on success. -1 on failure
- */
-static int fw_io_register_readless_read_region_v3(struct fw_io_ctx *ctx, void __iomem *bar0, u64 bar0_size, void __iomem *bar2, u64 bar2_size)
-{
-	// NOTE: V3 bar0->device physical mapping is non contiguous so restrict the RR window.
-	//
-	if (fw_io_register_read_region(ctx, bar0, V3_PCIE_BAR0_APB_IO_0_SIZE, V3_APB_IO_0_BASE)) {
-		pr_err("failed to register readless read BAR0 region\n");
-		return -1;
-	}
-	return 0;
-}
-
-/**
  * fw_io_read_csr_array() - Read the CSR array
  *
  * @param addrs: array of CSR addresses to be read
@@ -1091,7 +1149,7 @@ static int fw_io_post_metric_v3(struct fw_io_ctx *ctx, u8 *data, u32 size)
  */
 static int mmap_get_bar4_offset_v3(u64 start_addr, u64 size, u64 *offset)
 {
-	u64 hbm_dist = narch_is_qemu() ? (ndhal->ndhal_pci.dram_bar_size / 4) : V3_HBM_SIZE;
+	u64 hbm_dist = dynamic_hbm_sizing ? (ndhal->ndhal_pci.dram_bar_size / 4) : V3_HBM_SIZE;
 
 	if (start_addr >= V3_HBM_0_BASE && start_addr + size <= V3_HBM_0_BASE + V3_HBM_ACTIVE_SIZE)
 		*offset = start_addr;
@@ -1201,6 +1259,7 @@ static const u32 v3_torus_routing_id_to_user_id[] = {
 static const struct neuron_platform_desc v3_platform_std = {
 	.type = NEURON_PLATFORM_TYPE_STD,
 	.family = NEURON_PLATFORM_FAMILY_TRN2,
+	.pci_host_base = V3_PCIE_A0_BASE,
 	.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_TABLE, .table = { v3_torus_routing_id_to_user_id, V3_ROUTING_ID_TBL_SZ } },
 	.device_count = 16,
 	.default_node_cnt = 0,
@@ -1251,6 +1310,7 @@ static const struct neuron_platform_desc v3_platform_table[] = {
 		.instance_names = v3_trn2_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
 		.family = NEURON_PLATFORM_FAMILY_TRN2,
+		.pci_host_base = V3_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_TABLE, .table = { v3_torus_routing_id_to_user_id, V3_ROUTING_ID_TBL_SZ } },
 		.device_count = 16,
 		.default_node_cnt = 0,
@@ -1266,6 +1326,7 @@ static const struct neuron_platform_desc v3_platform_table[] = {
 		.instance_names = v3_trn2n_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
 		.family = NEURON_PLATFORM_FAMILY_TRN2,
+		.pci_host_base = V3_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_TABLE, .table = { v3_torus_routing_id_to_user_id, V3_ROUTING_ID_TBL_SZ } },
 		.device_count = 16,
 		.default_node_cnt = 0,
@@ -1281,6 +1342,7 @@ static const struct neuron_platform_desc v3_platform_table[] = {
 		.instance_names = v3_ultraserver_instance_names,
 		.type = NEURON_PLATFORM_TYPE_ULTRASERVER,
 		.family = NEURON_PLATFORM_FAMILY_TRN2_ULTRASERVER,
+		.pci_host_base = V3_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_TABLE, .table = { v3_torus_routing_id_to_user_id, V3_ROUTING_ID_TBL_SZ } },
 		.device_count = 16,
 		.default_node_cnt = 4,
@@ -1295,6 +1357,7 @@ static const struct neuron_platform_desc v3_platform_table[] = {
 	{
 		.instance_names = v3_pds_instance_names,
 		.type = NEURON_PLATFORM_TYPE_PDS,
+		.pci_host_base = V3_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 16,
 		.default_node_cnt = 4,
@@ -1308,6 +1371,7 @@ static const struct neuron_platform_desc v3_platform_table[] = {
 		.instance_names = v3_max_instance_names,
 		.type = NEURON_PLATFORM_TYPE_MAX,
 		.family = NEURON_PLATFORM_FAMILY_TRN3_GEN2_ULTRASERVER, /* trn2max is a dev platform on the deprecation path; use TRN3_GEN2_ULTRASERVER as it is the publicly documented family for MAX topology */
+		.pci_host_base = V3_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 4,
 		.default_node_cnt = 1,
@@ -1322,6 +1386,7 @@ static const struct neuron_platform_desc v3_platform_table[] = {
 		.instance_names = v3_3xl_instance_names,
 		.type = NEURON_PLATFORM_TYPE_STD,
 		.family = NEURON_PLATFORM_FAMILY_TRN2,
+		.pci_host_base = V3_PCIE_A0_BASE,
 		.routing_config = { .type = NEURON_PLATFORM_ROUTING_TYPE_SEQUENTIAL },
 		.device_count = 1,
 		.default_node_cnt = 0,
@@ -1531,7 +1596,7 @@ static void ncdev_get_default_tpbs_for_hbm_v3(u32 hbm_index, u32 tpbs[MAX_NC_PER
  */
 static void ndma_get_wait_for_completion_time_v3(u32 count, bool async, u64 *first_wait_time, u64 *following_wait_time)
 {
-	u64 est_wait_time = 2 * (count -1);
+	u64 est_wait_time = (count > 1) ? (2 * (count - 1)) : 2;
 	*first_wait_time = async ? 1 : (est_wait_time - 1);  // FIXME - need to adjust for zerocopy
 	*following_wait_time = (est_wait_time * 400) - *first_wait_time;
 
@@ -1959,6 +2024,10 @@ static int perf_set_profile_v3(struct neuron_device *nd, uint32_t profile)
 	int ret;
 	int init_ret;
 
+	// the H2T rings are freed and rebuilt below, same as a reset does
+	if (mutex_lock_killable(&nd->h2t_reset_lock))
+		return -EINTR;
+
 	ndmar_close_ncs(nd, NEURON_NC_MAP_DEVICE);
 
 	ret = fw_io_set_power_profile(nd->fw_io_ctx, profile);
@@ -1987,6 +2056,7 @@ static int perf_set_profile_v3(struct neuron_device *nd, uint32_t profile)
 	if (init_ret) {
 		pr_err("nd%d: failed to initialize dma after perf profile set\n", nd->device_index);
 	}
+	mutex_unlock(&nd->h2t_reset_lock);
 
 	return ret ? ret : init_ret;
 }
@@ -2171,7 +2241,7 @@ int ndhal_register_funcs_v3(void) {
 
 	ndhal->ndhal_arch.platform = ndhal_select_platform_v3();
 	ndhal->ndhal_arch.narch_platform_ready = narch_platform_ready_v3;
-	ndhal->ndhal_address_map.pci_host_base = V3_PCIE_A0_BASE;
+	ndhal->ndhal_address_map.pci_host_base = ndhal->ndhal_arch.platform->pci_host_base;
 	ndhal->ndhal_address_map.mmap_nc_event_offset = V3_MMAP_NC_EVENT_OFFSET;
 	ndhal->ndhal_address_map.mmap_nc_sema_read_offset = V3_MMAP_NC_SEMA_READ_OFFSET;
 	ndhal->ndhal_address_map.mmap_nc_sema_set_offset = V3_MMAP_NC_SEMA_SET_OFFSET;
@@ -2192,7 +2262,6 @@ int ndhal_register_funcs_v3(void) {
 	ndhal->ndhal_reset.initiate_max_wait_time = V3_NR_RESET_INIT_MAX_TOTAL_WAIT_TIME_MS;
 	ndhal->ndhal_reset.retry_count = NR_RESET_RETRY_COUNT;
 	ndhal->ndhal_reset.nr_post_reset_config = nr_post_reset_config_v3;
-	fw_metrics_init_reader_v3();
 	ndhal->ndhal_topsp.ts_nq_init = ts_nq_init_v3;
 	ndhal->ndhal_topsp.ts_nq_destroy_one = ts_nq_destroy_one_v3;
 	ndhal->ndhal_topsp.ts_nq_get_nqid = ts_nq_get_nqid_v3;
@@ -2201,6 +2270,7 @@ int ndhal_register_funcs_v3(void) {
 	ndhal->ndhal_nc.nc_get_event_addr = nc_get_event_addr_v3;
 	ndhal->ndhal_nq.nnq_get_nqid = nnq_get_nqid_v3;
 	ndhal->ndhal_nq.nnq_set_hwaddr = nnq_set_hwaddr_v3;
+	ndhal->ndhal_nq.nnq_hw_disable = nnq_hw_disable_v3;
 	ndhal->ndhal_nq.nnq_get_nq_queue_count = nnq_get_nq_queue_count_v3;
 	ndhal->ndhal_nq.nnq_get_nq_h2d_id = nnq_get_nq_h2d_id_v3;
 	ndhal->ndhal_nq.nnq_get_h2d_id = nnq_get_h2d_id_v3;
@@ -2212,6 +2282,7 @@ int ndhal_register_funcs_v3(void) {
 	ndhal->ndhal_mpset.small_pool_supported = true;
 	ndhal->ndhal_mpset.mpset_set_dram_and_mpset_info = mpset_set_dram_and_mpset_info_v3;
 	ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id = ndmar_get_h2t_eng_id_v3;
+	ndhal->ndhal_ndmar.ndmar_h2t_eng_idx_to_id = ndmar_h2t_eng_idx_to_id_v3;
 	ndhal->ndhal_ndmar.ndmar_get_h2t_def_qid = ndmar_get_h2t_def_qid_v3;
 	ndhal->ndhal_ndmar.ndmar_ctx_queue_bit = ndmar_ctx_queue_bit_v3;
 	ndhal->ndhal_ndmar.ndmar_ctx_queue_from_bit = ndmar_ctx_queue_from_bit_v3;
@@ -2220,8 +2291,14 @@ int ndhal_register_funcs_v3(void) {
 	ndhal->ndhal_ndmar.ndmar_is_nx_ring = ndmar_is_nx_ring_v3;
 	ndhal->ndhal_ndmar.ndmar_quiesce_queues = ndmar_quiesce_queues_v3;
 	ndhal->ndhal_fw_io.new_readless_read_min_api_version = 7;
+	ndhal->ndhal_fw_io.get_num_host_iatu_regions_min_api_version = 0x17;
+	// highest supported misc ram version we advertise to firmware. 
+	// - We don't need to bump it on features newer fw always enables
+	// - We MUST bump it to enable features fw gates by driver support
+	ndhal->ndhal_fw_io.max_misc_ram_version = 0x16;
+	ndhal->ndhal_fw_io.feature_min_misc_ram_ver[MISC_RAM_FEATURE_POWER_ABOVE_FULL_SCALE] = 0x15;
+	ndhal->ndhal_fw_io.feature_min_misc_ram_ver[MISC_RAM_FEATURE_FW_METRICS] = 0x16;
 	ndhal->ndhal_fw_io.fw_io_topology = fw_io_topology_v3;
-	ndhal->ndhal_fw_io.fw_io_register_readless_read_region = fw_io_register_readless_read_region_v3;
 	ndhal->ndhal_fw_io.fw_io_read_csr_array = fw_io_read_csr_array_v3;
 	ndhal->ndhal_fw_io.fw_io_execute_request = fw_io_execute_request_v3;
 	ndhal->ndhal_fw_io.fw_io_post_metric = fw_io_post_metric_v3;
@@ -2296,6 +2373,9 @@ int ndhal_register_funcs_v3(void) {
 
 		// Disable metrics on qemu
 		nmetric_log_posts = 0;
+
+		// Enable dynamic bar sizing for hbm
+		dynamic_hbm_sizing = 1;
 	} else if (narch_is_emu()) {
 		// initialize emu setups to single-tpb by default
 		if (nc_per_dev_param == 0) {

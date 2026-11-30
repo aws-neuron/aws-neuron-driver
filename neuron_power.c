@@ -37,7 +37,7 @@ static void npower_init_samples(struct neuron_power_samples *samples, u16 last_c
 
 	samples->num_data_points = 0;
 	samples->total_power_util_bips = 0;
-	samples->min_power_bips = NEURON_MAX_POWER_UTIL_BIPS;
+	samples->min_power_bips = U16_MAX;
 	samples->max_power_bips = NEURON_MIN_POWER_UTIL_BIPS;
 	for (die = 0; die < ndhal->ndhal_address_map.dice_per_device; die++) {
 		samples->last_counter[die] = last_count[die];
@@ -95,6 +95,18 @@ static inline u16 npower_get_sample_num(u32 power_sample)
 }
 
 /**
+ * npower_max_util_bips() - the highest power utilization firmware reports, in basis points
+ *
+ * @nd: pointer to a neuron device structure
+ */
+static u16 npower_max_util_bips(struct neuron_device *nd)
+{
+	if (fw_io_misc_ram_feature_supported(nd, MISC_RAM_FEATURE_POWER_ABOVE_FULL_SCALE))
+		return NEURON_MAX_POWER_ABOVE_FULL_SCALE_UTIL_BIPS;
+	return NEURON_MAX_POWER_UTIL_BIPS;
+}
+
+/**
  * npower_classify_die_observation() - figure out what the per-die cache should say after
  *                                     a single power read attempt
  *
@@ -102,6 +114,7 @@ static inline u16 npower_get_sample_num(u32 power_sample)
  *            otherwise)
  * @raw_sample: the raw power sample word from firmware.  Only meaningful when @read_ret
  *              is 0.
+ * @max_util_bips: the highest legal util value, from npower_max_util_bips()
  * @entry: location to fill in with the cache entry we should store after this
  *         observation
  *
@@ -115,7 +128,7 @@ static inline u16 npower_get_sample_num(u32 power_sample)
  *     sysfs row can show it for debugging).
  *   - Otherwise, record a GOOD entry with the new util/counter pair.
  */
-static void npower_classify_die_observation(int read_ret, u32 raw_sample,
+static void npower_classify_die_observation(int read_ret, u32 raw_sample, u16 max_util_bips,
                                             struct neuron_power_die_cache_entry *entry)
 {
 	u16 util;
@@ -133,8 +146,8 @@ static void npower_classify_die_observation(int read_ret, u32 raw_sample,
 	cnt = npower_get_sample_num(raw_sample);
 
 	entry->populated = true;
-	entry->state = (util > NEURON_MAX_POWER_UTIL_BIPS) ? NEURON_POWER_DIE_STATE_BOGUS
-	                                                  : NEURON_POWER_DIE_STATE_GOOD;
+	entry->state = (util > max_util_bips) ? NEURON_POWER_DIE_STATE_BOGUS
+	                                      : NEURON_POWER_DIE_STATE_GOOD;
 	entry->util_bips = util;
 	entry->counter = cnt;
 }
@@ -155,7 +168,7 @@ static int npower_store_utilization(struct neuron_device *nd, u16 utilization, u
 	static unsigned missed_logging_messages = 0;
 	unsigned die;
 
-	if (utilization > NEURON_MAX_POWER_UTIL_BIPS) {
+	if (utilization > npower_max_util_bips(nd)) {
 		// Bogus power values should never happen.  But if they do, don't spam the logs
 		if (jiffies > last_logging_jiffies + 10 * HZ) {
 			last_logging_jiffies = jiffies;
@@ -241,7 +254,7 @@ static void npower_calculate_stats(struct neuron_power_samples *current_samples,
 		new_stats->avg_power_bips =
 			current_samples->total_power_util_bips / current_samples->num_data_points;
 	} else {
-		// If we never got a measurement, min power will have been initialized to 100%.
+		// If we never got a measurement, min power will have been initialized to the max.
 		// Sanitize that so that we don't print a misleading value in the logs.
 		u16 min_power_to_log = current_samples->min_power_bips;
 		if (min_power_to_log > current_samples->max_power_bips) {
@@ -339,7 +352,7 @@ static void __maybe_unused npower_update_die_cache(struct neuron_device *nd, uns
 {
         struct neuron_power_die_cache_entry next;
 
-        npower_classify_die_observation(read_ret, raw_sample, &next);
+        npower_classify_die_observation(read_ret, raw_sample, npower_max_util_bips(nd), &next);
 
         npower_acquire_lock(nd);
         nd->power.per_die_cache[die] = next;
@@ -606,6 +619,8 @@ int npower_init_stats(struct neuron_device *nd)
                 pr_err("npower_init_power_stats: nd is NULL\n");
                 return -1;
         }
+
+        mutex_init(&nd->power.stats_lock);
 
         // Initialize the samples to base value, then set the stats' status to "no data".  This will prevent
         // us from serving up any stats if an application reads from sysfs before we have gotten

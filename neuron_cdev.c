@@ -285,7 +285,7 @@ static int ncdev_dma_copy_descriptors(struct neuron_device *nd, unsigned int cmd
 		if (ret) {
 			break;
 		}
-		ret = ndma_memcpy_dma_copy_descriptors(nd, src_mc->va, 0, mc, offset + copy_offset,
+		ret = ndma_memcpy_dma_copy_descriptors(nd, src_mc, 0, mc, offset + copy_offset,
 						       copy_size, queue_type);
 		if (ret) {
 			break;
@@ -352,6 +352,7 @@ static int ncdev_dma_descriptor_copyout(struct neuron_device *nd, void *param)
 {
 	struct neuron_ioctl_dma_descriptor_copyout arg;
 	struct mem_chunk *tx = NULL, *rx = NULL, *mc = NULL;
+	struct mem_chunk *src_mc = NULL;
 	u32 tx_size = 0, rx_size = 0;
 	void *addr = NULL;
 	u32 desc_size = sizeof(union udma_desc), total_size, offset; 
@@ -409,26 +410,32 @@ static int ncdev_dma_descriptor_copyout(struct neuron_device *nd, void *param)
 	}
 
 	if (mc->mem_location == MEM_LOC_DEVICE) {
-		addr = kmalloc(total_size, GFP_KERNEL);
-		if (addr == NULL) {
-			ret = -ENOMEM;
+		ret = mc_alloc_align(nd, MC_LIFESPAN_LOCAL, total_size, 0, MEM_LOC_HOST, 0, mc->nc_id,
+				     NEURON_MEMALLOC_TYPE_NCDEV_HOST, &src_mc);
+		if (ret)
 			goto done;
-		}
-		ret = ndma_memcpy(nd, mc->nc_id, pa, virt_to_phys(addr) | ndhal->ndhal_address_map.pci_host_base, total_size); 
+		ret = ndma_memcpy(nd, mc->nc_id, pa, src_mc->pa, total_size);
 
 		if (ret) {
-			kfree(addr);
+			mc_free(&src_mc);
 			goto done;
 		}
+		addr = src_mc->va;
 	} else {
 		addr = mc->va + offset;
 	}
 
 	ret = copy_to_user(arg.buffer, addr, total_size);
 	if (mc->mem_location == MEM_LOC_DEVICE)
-		kfree(addr);
+		mc_free(&src_mc);
 
 done:
+	if (tx != NULL) {
+		mc_put(&tx, MC_REF_TYPE_INTERNAL);
+	}
+	if (rx != NULL) {
+		mc_put(&rx, MC_REF_TYPE_INTERNAL);
+	}
 	ndmar_release_engine(eng);
 	return ret;
 }
@@ -448,11 +455,11 @@ static int ncdev_mem_alloc(struct neuron_device *nd, void *param)
 	mem_alloc_category_t mem_alloc_type;
 	if (mem_alloc_arg.host_memory) {
 		location = MEM_LOC_HOST;
-		mem_alloc_type = NEURON_MEMALLOC_TYPE_UNKNOWN_HOST;
+		mem_alloc_type = NEURON_MEMALLOC_TYPE_UNKNOWN_HOST | NEURON_MEMALLOC_FLAG_USER;
 	}
 	else {
 		location = MEM_LOC_DEVICE;
-		mem_alloc_type = NEURON_MEMALLOC_TYPE_UNKNOWN_DEVICE;
+		mem_alloc_type = NEURON_MEMALLOC_TYPE_UNKNOWN_DEVICE | NEURON_MEMALLOC_FLAG_USER;
 	}
 	ret = mc_alloc_align(nd, MC_LIFESPAN_CUR_PROCESS, mem_alloc_arg.size, 0, location, mem_alloc_arg.hbm_index,
 		       mem_alloc_arg.nc_id, mem_alloc_type, &mc);
@@ -559,6 +566,7 @@ static int ncdev_mem_alloc_libnrt(struct neuron_device *nd, unsigned int cmd, vo
 			location = MEM_LOC_HOST;
 		else
 			location = MEM_LOC_DEVICE;
+		mem_type |= NEURON_MEMALLOC_FLAG_USER;
 		ret = mc_alloc_align(nd, MC_LIFESPAN_CUR_PROCESS, size, align, location, hbm_index, nc_id, mem_type, &mc);
 		if (ret)
 			return ret;
@@ -574,10 +582,7 @@ static int ncdev_mem_alloc_libnrt(struct neuron_device *nd, unsigned int cmd, vo
 		}
 
 		/* Fill in PA and copy the struct back to userspace */
-		if (mc->mem_location == MEM_LOC_HOST)
-			mem_alloc_arg.pa = mc->pa | ndhal->ndhal_address_map.pci_host_base;
-		else
-			mem_alloc_arg.pa = mc->pa;
+		mem_alloc_arg.pa = mc->pa;
 
 		ret = copy_to_user(param, &mem_alloc_arg, sizeof(mem_alloc_arg));
 		if (ret) {
@@ -593,6 +598,7 @@ static int ncdev_mem_alloc_libnrt(struct neuron_device *nd, unsigned int cmd, vo
 		location = MEM_LOC_HOST;
 	else
 		location = MEM_LOC_DEVICE;
+	mem_type |= NEURON_MEMALLOC_FLAG_USER;
 	ret = mc_alloc_align(nd, MC_LIFESPAN_CUR_PROCESS, size, align, location, hbm_index, nc_id, mem_type, &mc);
 	if (ret)
 		return ret;
@@ -668,13 +674,8 @@ static int ncdev_mem_get_extended_info(struct neuron_device *nd, void *param)
 	if (!mc)
 		return EINVAL;
 
-	if (mc->mem_location == MEM_LOC_HOST) {
-		local.pa = mc->pa | ndhal->ndhal_address_map.pci_host_base;
-		local.host_memory = true;
-	} else {
-		local.pa = mc->pa;
-		local.host_memory = false;
-	}
+	local.pa = mc->pa;
+	local.host_memory = (mc->mem_location == MEM_LOC_HOST);
 	local.size = mc->size;
 	local.mmap_offset = nmmap_offset(mc);
 	local.mem_handle = (u64)mc;
@@ -709,6 +710,7 @@ static int ncdev_mem_get_mc_mmap_info(struct neuron_device *nd, unsigned int cmd
 
 		arg.mmap_offset = mc->pa;
 		arg.size = mc->size;
+		mc_put(&mc, MC_REF_TYPE_INTERNAL);
 
 		return copy_to_user(param, &arg, sizeof(arg));
 	} else if (_IOC_SIZE(cmd) == sizeof(arg_v2)) {
@@ -725,6 +727,7 @@ static int ncdev_mem_get_mc_mmap_info(struct neuron_device *nd, unsigned int cmd
 		arg_v2.size = mc->size;
 
 		ret = ncdev_mem_chunk_to_mem_handle(nd, mc, &arg_v2.mem_handle);
+		mc_put(&mc, MC_REF_TYPE_INTERNAL);
 		if (ret)
 			return ret;
 
@@ -800,19 +803,13 @@ err_close_fd:
 static int ncdev_mem_free(struct neuron_device *nd, void *param)
 {
 	struct neuron_ioctl_mem_free mem_free_arg;
-	struct mem_chunk *mc;
 	int ret;
 
 	ret = neuron_copy_from_user(__func__, &mem_free_arg, (struct neuron_ioctl_mem_free *)param,
 			     sizeof(mem_free_arg));
 	if (ret)
 		return ret;
-	mc = ncdev_mem_handle_to_mem_chunk(nd, mem_free_arg.mem_handle);
-	if (!mc)
-		return -ENOENT;
-	trace_ioctl_mem_alloc(nd, mc);
-	mc_free(&mc);
-	return 0;
+	return  mc_free_by_handle(nd, mem_free_arg.mem_handle);
 }
 
 static int ncdev_memset(struct neuron_device *nd, unsigned int cmd, void *param)
@@ -1128,8 +1125,7 @@ static int ncdev_program_engine(struct neuron_device *nd, void *param)
 	if (ret)
 		goto error;
 
-	ret = ndma_memcpy(nd, 0, virt_to_phys(src_mc->va) | ndhal->ndhal_address_map.pci_host_base,
-			  arg.dst + arg.offset, arg.size);
+	ret = ndma_memcpy(nd, 0, src_mc->pa, arg.dst + arg.offset, arg.size);
 
     if (ret) {
 		pr_err("engine programming dma failed. addr: %llu\n", arg.dst + arg.offset);
@@ -1190,7 +1186,7 @@ static int ncdev_program_engine_nc(struct neuron_device *nd, unsigned int cmd, v
 	if (ret)
 		goto error;
 
-	ret = ndma_memcpy(nd, nc_id, virt_to_phys(src_mc->va) | ndhal->ndhal_address_map.pci_host_base, dst + offset, size);
+	ret = ndma_memcpy(nd, nc_id, src_mc->pa, dst + offset, size);
 
 	if (ret) {
 		pr_err("engine programming dma failed. nc_id: %d addr: %llu\n", nc_id,  dst + offset);
@@ -1277,13 +1273,13 @@ static int ncdev_mem_buf_copy(struct neuron_device *nd, unsigned int cmd, void *
 				if (ret) {
 					break;
 				}
-				ret = ndma_memcpy_buf_to_mc(nd, src_mc->va, 0, mc,
+				ret = ndma_memcpy_buf_to_mc(nd, src_mc->pa, 0, mc,
 							    offset + copy_offset, copy_size);
 				if (ret) {
 					break;
 				}
 			} else {
-				ret = ndma_memcpy_buf_from_mc(nd, src_mc->va, 0, mc,
+				ret = ndma_memcpy_buf_from_mc(nd, src_mc->pa, 0, mc,
 							      offset + copy_offset, copy_size);
 				if (ret) {
 					break;
@@ -1896,6 +1892,9 @@ static long ncdev_post_metric(struct neuron_device *nd, void *param)
 	if (ret)
 		return ret;
 
+	if (arg.data_size > FW_IO_REG_METRIC_BUF_SZ)
+		return -E2BIG;
+
 	data = kmalloc(arg.data_size, GFP_KERNEL);
 	if (data == NULL) {
 		ret = -ENOMEM;
@@ -1921,38 +1920,6 @@ static long ncdev_metric_ctrl(struct neuron_device *nd, void *param)
 
 	nmetric_set_mode(nd, arg.mode);
 	return 0;
-}
-
-static long ncdev_read_hw_counters(struct neuron_device *nd, void *param)
-{
-	int ret;
-	struct neuron_ioctl_read_hw_counters arg;
-	uint64_t *reg_addresses = NULL;
-	uint32_t *data = NULL;
-
-	ret = neuron_copy_from_user(__func__, &arg, (struct neuron_ioctl_read_hw_counters *)param, sizeof(arg));
-	if (ret)
-		return ret;
-
-	reg_addresses = kmalloc(arg.count * sizeof(uint64_t), GFP_KERNEL);
-	if (reg_addresses == NULL)
-		return -ENOMEM;
-	ret = neuron_copy_from_user(__func__, reg_addresses, arg.address, arg.count * sizeof(uint64_t));
-	if (ret != 0)
-		goto done;
-
-	data = kmalloc(arg.count * sizeof(uint32_t), GFP_KERNEL);
-	if (data == NULL)
-		goto done;
-
-	ret = fw_io_read_counters(nd->fw_io_ctx, reg_addresses, data, arg.count);
-	if (ret)
-		goto done;
-	ret = copy_to_user(arg.data, data, arg.count * sizeof(uint32_t));
-done:
-	kfree(reg_addresses);
-	kfree(data);
-	return ret;
 }
 
 static long ncdev_nc_reset(struct neuron_device *nd, void *param)
@@ -2152,6 +2119,8 @@ static long ncdev_driver_info(unsigned int cmd, void *param)
 											  NEURON_DRIVER_FEATURE_ASYNC_IO_SUPPORTED;
 			if (ndhal->ndhal_nq.h2d_dma_nq_nc_id_supported)
 				driver_info.feature_flags1 |= NEURON_DRIVER_FEATURE_H2D_DMA_NQ_NC_ID;
+			if (ndhal->ndhal_ndmar.ndmar_h2t_eng_idx_to_id)
+				driver_info.feature_flags1 |= NEURON_DRIVER_FEATURE_H2T_ENG_IDX;
 
 			return copy_to_user(param, &driver_info, sizeof(driver_info));
 		}
@@ -2801,14 +2770,12 @@ static long ncdev_hbm_scrub_start(struct neuron_device *nd, void *param) {
 	struct mem_chunk **completion_mc_ptr = &(nd->hbm_scrub_ctx.completion_marker_buf[arg.hbm_index]);
 	struct mem_chunk **hostbuf_mc = nd->hbm_scrub_ctx.hostbuf_mc;
 	*completion_mc_ptr = NULL;
-	void **completion_bufs[MAX_SCRUB_DMA_ENGINES];
 	uint32_t *buf = NULL;
 	int i = 0;
 	for (i = 0; i < num_dma_engines; i++) {
 		rx_mc[dma_engines[i]] = NULL;
 		tx_mc[dma_engines[i]] = NULL;
 		hostbuf_mc[dma_engines[i]] = NULL;
-		completion_bufs[i] = NULL;
 	}
 	int completion_buf_mc_size = DMA_COMPLETION_MARKER_SIZE * 2 * num_dma_engines;
 	ret = mc_alloc_align(nd, MC_LIFESPAN_CUR_PROCESS, completion_buf_mc_size, 0, MEM_LOC_HOST, 0, arg.nc_id, NEURON_MEMALLOC_TYPE_CODE_HOST, completion_mc_ptr);
@@ -2849,7 +2816,6 @@ static long ncdev_hbm_scrub_start(struct neuron_device *nd, void *param) {
 		if (ret) {
 			goto scrub_init_fail;
 		}
-		completion_bufs[i] = (*completion_mc_ptr)->va + (i * DMA_COMPLETION_MARKER_SIZE * 2);
 		uint32_t eng_id = dma_engines[i];
 		uint32_t qid = 0;
 		ret = ndmar_queue_init(nd, eng_id, qid, allocated_descs, allocated_descs, tx_mc[dma_engines[i]],
@@ -2917,7 +2883,7 @@ static long ncdev_hbm_scrub_start(struct neuron_device *nd, void *param) {
 		struct ndma_eng   *eng   = &nd->ndma_engine[eng_id];
 		struct ndma_queue *queue = &eng->queues[qid];
 		struct ndma_ring  *ring  = &queue->ring_info;
-		ret = ndma_memcpy_add_completion_desc(eng, ring, completion_bufs[i], UDMA_M2M_BARRIER_NONE);
+		ret = ndma_memcpy_add_completion_desc(eng, ring, *completion_mc_ptr, (u64)i * DMA_COMPLETION_MARKER_SIZE * 2, UDMA_M2M_BARRIER_NONE);
 		if (ret) {
 			goto scrub_init_fail;
 		}
@@ -3198,57 +3164,85 @@ static int ncdev_h2t_dma_alloc_queues(struct neuron_device *nd, unsigned int cmd
 	int ret;
 	int i;
 	int qid;
-	struct neuron_ioctl_h2t_dma_alloc_queues arg;
+	int eng_id;
+	int copy_eng_id;
+	struct neuron_ioctl_h2t_dma_alloc_queues_v2 arg_v2 = { .h2t_eng_idx = NEURON_DMA_H2T_ENG_IDX_DEFAULT };
+	struct neuron_ioctl_h2t_dma_alloc_queues *arg = &arg_v2.v1; // everything that is returned is in v1
+	static_assert(sizeof(*arg) != sizeof(arg_v2));
+	u32 size;
 
-	ret = neuron_copy_from_user(__func__, &arg, (struct neuron_ioctl_h2t_dma_alloc_queues*)param, sizeof(arg));
+	// compatibility check: v1 leaves the engine index at its default
+	if (_IOC_SIZE(cmd) == sizeof(*arg)) {
+		size = sizeof(*arg);
+	} else if (_IOC_SIZE(cmd) == sizeof(arg_v2)) {
+		size = sizeof(arg_v2);
+	} else {
+		return -EINVAL;
+	}
+
+	ret = neuron_copy_from_user(__func__, &arg_v2, param, size);
 	if (ret)
 		return ret;
 
-	if (arg.nc_id >= ndhal->ndhal_address_map.nc_per_device) {
-		pr_err("nd%02d: invalid nc %d provided", nd->device_index, arg.nc_id);
+	if (arg->nc_id >= ndhal->ndhal_address_map.nc_per_device) {
+		pr_err("nd%02d: invalid nc %d provided", nd->device_index, arg->nc_id);
 		return -E2BIG;
 	}
 	
-	if (arg.copy_queue_cnt + arg.service_queue_cnt >= ndhal->ndhal_udma.num_queues) {
-		pr_err("nd%02d: invalid total queue count %d provided", nd->device_index, arg.copy_queue_cnt + arg.service_queue_cnt);
+	if (arg->copy_queue_cnt + arg->service_queue_cnt >= ndhal->ndhal_udma.num_queues) {
+		pr_err("nd%02d: invalid total queue count %d provided", nd->device_index, arg->copy_queue_cnt + arg->service_queue_cnt);
 		return -E2BIG;
 	}
 
-	arg.copy_queue_bmap = 0;
-	arg.service_queue_bmap = 0;
+	// not -EINVAL for a bad engine index: callers read -EINVAL as "the driver can't allocate h2t queues"
+	if (arg_v2.rsvd[0] || arg_v2.rsvd[1] || arg_v2.rsvd[2]) {
+		pr_err("nd%02d: h2t dma alloc queues reserved bytes must be zero", nd->device_index);
+		return -E2BIG;
+	}
+	// the engine index places the copy queues; service queues are used by the runtime directly and
+	// stay on the nc's default engine
+	eng_id = ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, arg->nc_id);
+	copy_eng_id = ndmar_resolve_h2t_eng_id(nd, arg->nc_id, arg_v2.h2t_eng_idx);
+	if (copy_eng_id < 0) {
+		pr_err("nd%02d: h2t engine index %d can't be used: %d", nd->device_index, arg_v2.h2t_eng_idx, copy_eng_id);
+		return copy_eng_id;
+	}
 
-	for (i=0; i < arg.copy_queue_cnt; i++) {
-		ret = ndmar_h2t_ring_request(nd, arg.nc_id, true, &qid);
+	arg->copy_queue_bmap = 0;
+	arg->service_queue_bmap = 0;
+
+	for (i=0; i < arg->copy_queue_cnt; i++) {
+		ret = ndmar_h2t_ring_request(nd, arg->nc_id, copy_eng_id, true, &qid);
 		if (ret) {
 			goto done;
 		}
-		arg.copy_queue_bmap |= (1<<qid);
+		arg->copy_queue_bmap |= (1<<qid);
 	}
 
-	for (i=0; i < arg.service_queue_cnt; i++) {
-		ret = ndmar_h2t_ring_request(nd, arg.nc_id, false, &qid);
+	for (i=0; i < arg->service_queue_cnt; i++) {
+		ret = ndmar_h2t_ring_request(nd, arg->nc_id, eng_id, false, &qid);
 		if (ret) {
 			goto done;
 		}
-		arg.service_queue_bmap |= (1<<qid);
+		arg->service_queue_bmap |= (1<<qid);
 	}
 
-	arg.copy_default_queue = ndhal->ndhal_ndmar.ndmar_get_h2t_def_qid(arg.nc_id);
+	arg->copy_default_queue = ndhal->ndhal_ndmar.ndmar_get_h2t_def_qid(arg->nc_id);
 
-	ret = neuron_copy_to_user(__func__, param, &arg, sizeof(arg));
+	ret = neuron_copy_to_user(__func__, param, arg, sizeof(*arg));
 	if (ret)
 		goto done;
 
 done:
 	if (ret) {
-		u32 combined_queue_bmap = arg.copy_queue_bmap | arg.service_queue_bmap;
+		u32 combined_queue_bmap = arg->copy_queue_bmap | arg->service_queue_bmap;
 		for (i=0; i < ndhal->ndhal_udma.num_queues; i++) {
 			if ((1<<i) & combined_queue_bmap) {
-				ndmar_h2t_ring_release(nd, arg.nc_id, i);
+				ndmar_h2t_ring_release(nd, arg->nc_id, i);
 			}
 		}
-		arg.copy_queue_bmap = 0;
-		arg.service_queue_bmap = 0;
+		arg->copy_queue_bmap = 0;
+		arg->service_queue_bmap = 0;
 	}
 	return ret;
 }
@@ -3396,12 +3390,12 @@ static int ncdev_get_async_h2d_dma_compl_queues(struct neuron_device *nd, void *
 	 */
 	memset(arg.compl_queue_info, 0, sizeof(arg.compl_queue_info));
 
-	eng_id = ndhal->ndhal_ndmar.ndmar_get_h2t_eng_id(nd, arg.nc_id);
-
 	for (qid = 0; qid < DMA_MAX_Q_MAX; qid++) {
 		if (!(arg.qid_bitmap & (1u << qid))) {
 			continue;
 		}
+
+		eng_id = ndmar_h2t_queue_eng_id(nd, arg.nc_id, qid);
 
 		struct ndma_ring *ring = &nd->ndma_engine[eng_id].queues[qid].ring_info;
 		struct ndma_h2d_compl_queue *compl_queue = &ring->dma_compl_queue;
@@ -3479,6 +3473,106 @@ static int ncdev_pcie_profile(struct neuron_device *nd, void *param)
 	}
 
 	return ret;
+}
+
+static int ncdev_set_host_iatu_regions(struct neuron_device *nd, void *param)
+{
+	struct neuron_ioctl_set_host_iatu_regions arg;
+	struct fw_io_iatu_entry entries[NEURON_IOCTL_MAX_IATU_ENTRIES];
+	struct neuron_mempool *secure_mp = &nd->mpset.mp_neuron_rsvd_host_region;
+	phys_addr_t rsvd_base;
+	u64 rsvd_size;
+	u8 num_entries;
+	u32 i;
+	int ret;
+
+	ret = neuron_copy_from_user(__func__, &arg, param, sizeof(arg));
+	if (ret) {
+		return ret;
+	}
+
+	// The driver always programs the whole reserved host region as entry 0, so the
+	// caller can supply at most NEURON_IOCTL_MAX_IATU_ENTRIES - 1 more.
+	if (arg.num_entries > NEURON_IOCTL_MAX_IATU_ENTRIES - 1) {
+		return -E2BIG;
+	}
+
+	// The reserved host region is the anchor entry; without it there is nothing
+	// meaningful to program. Every device programs the whole region, not just
+	// the slice backing its own host pool.
+	if (!mpset_get_neuron_rsvd_host_region(&rsvd_base, &rsvd_size) || !secure_mp->initialized) {
+		pr_err("cannot program host iATU regions: reserved host region pool not initialized\n");
+		return -ENOTSUPP;
+	}
+
+	entries[0].host_addr = (uint64_t)rsvd_base;
+	entries[0].size = rsvd_size;
+	for (i = 0; i < arg.num_entries; i++) {
+		entries[i + 1].host_addr = arg.entries[i].host_addr;
+		entries[i + 1].size = arg.entries[i].size;
+	}
+	num_entries = (u8)(arg.num_entries + 1);
+
+	// Only the first call per device programs the iATU regions. Later calls
+	// succeed if they request the same regions and fail otherwise. Hold the lock
+	// across the FWIO call so a concurrent caller can't observe success before
+	// programming completes.
+	//
+	// If secure mode was found already enabled in firmware after a reset (e.g.
+	// across a driver reload), the driver doesn't know the programmed entries.
+	// Send the request anyway: firmware succeeds without touching the iATU if it
+	// matches what is programmed, and fails otherwise.
+	mutex_lock(&nd->secure_mode.lock);
+	if (nd->secure_mode.enabled && nd->secure_mode.num_entries != 0) {
+		if (nd->secure_mode.num_entries != num_entries ||
+		    memcmp(nd->secure_mode.entries, entries, num_entries * sizeof(entries[0]))) {
+			pr_err("nd%02d: host iATU regions already programmed with different entries\n", nd->device_index);
+			ret = -EEXIST;
+		}
+		goto done;
+	}
+
+	// Configuring iATU regions briefly isolates the host PCIe link, which can make in-flight DMAs
+	// reading/writing any host memory, inside the iATU regions or not, time out and abort.
+	// Currently, userspace is responsible for not running any such DMAs in parallel with Secure Mode configuration.
+	// Hold h2t_reset_lock so the driver's own H2T reads (fw layout) stay off.
+	mutex_lock(&nd->h2t_reset_lock);
+	ret = fw_io_set_host_iatu_regions(nd->fw_io_ctx, entries, num_entries);
+	mutex_unlock(&nd->h2t_reset_lock);
+	if (ret) {
+		goto done;
+	}
+
+	memcpy(nd->secure_mode.entries, entries, num_entries * sizeof(entries[0]));
+	nd->secure_mode.num_entries = num_entries;
+
+	// NOTE: New H2D DMAs will go through the buffered io path, but any already
+	// queued zerocopy DMAs will fail because their userspace buffers are outside
+	// the iATU regions.
+	WRITE_ONCE(nd->secure_mode.enabled, true);
+	pr_info("nd%02d: secure mode configured, %u host iATU regions programmed\n",
+		nd->device_index, num_entries);
+
+done:
+	mutex_unlock(&nd->secure_mode.lock);
+	return ret;
+}
+
+static int ncdev_get_num_host_iatu_regions(struct neuron_device *nd, void *param)
+{
+	struct neuron_ioctl_get_num_host_iatu_regions arg = {0};
+	u8 num_regions;
+	int ret;
+
+	// Ask firmware rather than reporting the cached state, which doesn't
+	// survive an FLR or a driver reload.
+	ret = fw_io_get_num_host_iatu_regions(nd->fw_io_ctx, &num_regions);
+	if (ret) {
+		return ret;
+	}
+
+	arg.num_regions = num_regions;
+	return neuron_copy_to_user(__func__, param, &arg, sizeof(arg));
 }
 
 inline static long ncdev_misc_ioctl(struct file *filep, unsigned int cmd, unsigned long param) {
@@ -3648,7 +3742,7 @@ static long ncdev_ioctl(struct file *filep, unsigned int cmd, unsigned long para
 	} else if (cmd == NEURON_IOCTL_DMA_DESCRIPTOR_COPYOUT) {
 		return ncdev_dma_descriptor_copyout(nd, (void *)param);
 	} else if (cmd == NEURON_IOCTL_DMA_QUIESCE_QUEUES) {
-		pr_err("NEURON_IOCTL_DMA_QUIESCE_QUEUES is no longer supported\n");
+		pr_err_ratelimited("NEURON_IOCTL_DMA_QUIESCE_QUEUES is no longer supported\n");
 		return -ENOIOCTLCMD;
 	} else if (cmd == NEURON_IOCTL_MEM_ALLOC) {
 		return ncdev_mem_alloc(nd, (void *)param);
@@ -3713,7 +3807,8 @@ static long ncdev_ioctl(struct file *filep, unsigned int cmd, unsigned long para
 	} else if (cmd == NEURON_IOCTL_NOTIFICATIONS_QUEUE_INFO) {
 		return -1;
 	} else if (cmd == NEURON_IOCTL_READ_HW_COUNTERS) {
-		return ncdev_read_hw_counters(nd, (void *)param);
+		pr_err_ratelimited("NEURON_IOCTL_READ_HW_COUNTERS is no longer supported\n");
+		return -ENOIOCTLCMD;
 	} else if (cmd == NEURON_IOCTL_ACQUIRE_NEURON_DS) {
 		return ncdev_acquire_neuron_ds(nd, (void *)param);
 	} else if (cmd == NEURON_IOCTL_RELEASE_NEURON_DS) {
@@ -3740,7 +3835,7 @@ static long ncdev_ioctl(struct file *filep, unsigned int cmd, unsigned long para
 		return ncdev_hbm_scrub_start(nd, (void*)param);
 	} else if (cmd == NEURON_IOCTL_HBM_SCRUB_WAIT) {
 		return ncdev_hbm_scrub_wait_for_cmpl(nd, (void*)param);
-	} else if (cmd == NEURON_IOCTL_H2T_DMA_ALLOC_QUEUES) {
+	} else if (_IOC_NR(cmd) == _IOC_NR(NEURON_IOCTL_H2T_DMA_ALLOC_QUEUES_V2)) {
 		return ncdev_h2t_dma_alloc_queues(nd, cmd, (void*)param);
 	} else if (cmd == NEURON_IOCTL_H2T_DMA_FREE_QUEUES) {
 		return ncdev_h2t_dma_free_queues(nd, cmd, (void*)param);
@@ -3758,6 +3853,10 @@ static long ncdev_ioctl(struct file *filep, unsigned int cmd, unsigned long para
 		return ncdev_get_fw_bars(nd, (void*)param);
 	} else if (cmd == NEURON_IOCTL_PCIE_PROFILE) {
 		return ncdev_pcie_profile(nd, (void*)param);
+	} else if (cmd == NEURON_IOCTL_SET_HOST_IATU_REGIONS) {
+		return ncdev_set_host_iatu_regions(nd, (void*)param);
+	} else if (cmd == NEURON_IOCTL_GET_NUM_HOST_IATU_REGIONS) {
+		return ncdev_get_num_host_iatu_regions(nd, (void*)param);
 	}
 
 	// B/W compatibility

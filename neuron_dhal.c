@@ -18,7 +18,7 @@ int neuron_dhal_init(unsigned int pci_device_id) {
     mutex_lock(&ndhal_init_lock);
     if (!ndhal) { // double check ndhal to prevent race condition
         // allocate memory for ndhal
-        ndhal = kmalloc(sizeof(struct neuron_dhal), GFP_KERNEL);
+        ndhal = kzalloc(sizeof(struct neuron_dhal), GFP_KERNEL);
         if (ndhal == NULL) {
             pr_err("Can't allocate memory for neuron_dhal.\n");
             mutex_unlock(&ndhal_init_lock);

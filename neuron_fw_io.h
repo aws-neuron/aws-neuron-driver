@@ -7,6 +7,9 @@
 
 #include <linux/types.h>
 
+struct neuron_device;
+struct mem_chunk;
+
 union fw_io_request_hdr {
 	struct {
 		u8 sequence_number; // sequence number to be copied in the next response.
@@ -81,6 +84,7 @@ enum fw_io_get_data_type {
 	FW_IO_GET_DATA_AVAILABLE_PROFILES = 0x02,
 	FW_IO_GET_DATA_BAR_INFO = 0x10,
 	FW_IO_GET_DATA_PCIE_PROFILE = 0x11,
+	FW_IO_GET_DATA_NUM_HOST_IATU_REGIONS = 0x12,
 };
 
 struct fw_io_get_data_request {
@@ -121,6 +125,11 @@ struct fw_io_bar_entry {
 	uint64_t bar_address;
 };
 
+struct fw_io_iatu_entry {
+	uint64_t host_addr;
+	uint64_t size;
+};
+
 
 enum fw_io_get_available_profiles_feature {
 	FW_IO_AVAILABLE_PERF_PROFILES_ALL = 0,
@@ -146,8 +155,9 @@ enum {
 	FW_IO_CMD_GET_DATA = 4, // get various FW data (see fw_io_get_data_request)
 	FW_IO_CMD_SET_FEATURE = 5, // set feature bitmap
 	FW_IO_CMD_SET_PCIE_PROFILE = 7,
-	FW_IO_CMD_SET_MAX_VERSION = 8, // advertise the max misc-ram version the driver supports; selects the firmware HBM layout version
-	FW_IO_CMD_MAX = 9
+	FW_IO_CMD_SET_MAX_VERSION = 8, // tell firmware the driver's misc-ram version
+	FW_IO_CMD_SET_HOST_IATU_REGIONS = 9,
+	FW_IO_CMD_MAX = 10
 };
 
 enum {
@@ -287,6 +297,8 @@ struct fw_io_ctx {
 	u8 next_seq_num;
 	struct fw_io_request *request;
 	struct fw_io_response *response;
+	struct mem_chunk *request_mc;
+	struct mem_chunk *response_mc;
 	u64 request_addr;
 	u64 response_addr;
 	u32 request_response_size; // for simplicity always use the same buffer size for request and response
@@ -309,19 +321,6 @@ struct fw_io_ctx {
 
 
 /**
- * fw_io_register_read_region - Read a BAR region
- * 
- * @param ctx 
- * @param region_ptr 
- * @param region_size 
- * @param device_physical_address 
- * 
- * @return int: 0 on success; -1 on failure
- */
-int fw_io_register_read_region(struct fw_io_ctx *ctx, void __iomem *region_ptr,
-				      u64 region_size, u64 device_physical_address);
-
-/**
  * fw_io_read_csr_array_direct
  * 
  * @param addrs: an array of register addresses to read
@@ -332,17 +331,6 @@ int fw_io_register_read_region(struct fw_io_ctx *ctx, void __iomem *region_ptr,
  * @return int: 0 on success; -1 on failure
  */
 int fw_io_read_csr_array_direct(void **addrs, u32 *values, u32 num_csrs, bool operational);
-
-/**
- * fw_io_read_csr_array_readless
- * 
- * @param ptrs: an array of register addresses to read
- * @param values: read values stored here
- * @param num_csrs: the number of CSRs to read
- * 
- * @return int: 0 on success; -1 on failure
- */
-int fw_io_read_csr_array_readless(void **ptrs, u32 *values, u32 num_csrs);
 
 /**
  * fw_io_read_csr_array() - Read CSR(s) and return the value(s).
@@ -356,30 +344,15 @@ int fw_io_read_csr_array_readless(void **ptrs, u32 *values, u32 num_csrs);
  */
 int fw_io_read_csr_array(void **ptrs, u32 *values, u32 num_csrs, bool operational);
 
-/** Read the list of addresses given in the address list and returns it's values in the value list
- *
- * @param ctx[in]	- FWIO context
- * @param addr_in[in]	- List of registers to read
- * @param values[out]	- Buffer to store results.
- * @param num_req[in]	- Total number of registers in the addr_in
- *
- * @return 0 on success 1 on error
- */
-int fw_io_read(struct fw_io_ctx *ctx, u64 addr_in[], u32 val_out[], u32 num_req);
-
 
 /**
  * fw_io_setup() - Setup new FWIO for given device.
  *
- * @bar0: BAR0 virtual address
- * @bar0_size: Size of BAR0
- * @bar2: BAR2 virtual address
- * @bar2_size: Size of BAR2
+ * @nd: neuron device
  *
  * Return: fwio context on success, NULL on failure.
  */
-struct fw_io_ctx *fw_io_setup(void __iomem *bar0, u64 bar0_size,
-				  void __iomem *bar2, u64 bar2_size);
+struct fw_io_ctx *fw_io_setup(struct neuron_device *nd);
 
 /**
  * fw_io_destroy() - Removes previously setup FWIO.
@@ -411,6 +384,8 @@ int fw_io_post_metric_new(struct fw_io_ctx *ctx, u8 *data, u32 size);
 /**
  * fw_io_initiate_reset() - Initiate device local reset.
  *
+ * Caller must hold the fw_io lock until reset completes.
+ *
  * @bar0: Device's BAR0 base address
  * @device_reset: True if we are doing a device-level reset
  * @tpb_reset_map_lo: If device_reset is false (tpb reset), bitmap of blocks to reset (bits 0-31)
@@ -431,20 +406,6 @@ void fw_io_initiate_reset(void __iomem *bar0, bool device_reset, u32 tpb_reset_m
  * Return: true if reset is initiated, false if reset is not yet started.
  */
 bool fw_io_is_reset_initiated(void __iomem *bar0);
-
-/**
- * fw_io_read_counters() - Reads hardware counters
- *
- * @ctx - FWIO context of the device for which counters are read.
- * @addr_in: hardware counter addresses to read
- * @val_out: counters values
- * @num_ctrs: number of counters to read
- *
- * Return: 0 on success.
- *
- */
-int fw_io_read_counters(struct fw_io_ctx *ctx, uint64_t addr_in[], uint32_t val_out[],
-			uint32_t num_counters);
 
 /**
  * fw_io_server_info_read() - Read server info
@@ -484,8 +445,9 @@ int fw_io_device_id_read(void *bar0, u32 *device_id);
 /**
  * fw_io_device_power_read() - Read power utilization from firmware
  * @param bar - from bar
- * @param power  - output power, expressed as a percentage of maximum, in basis points (e.g. 0 - 10000)
- * @return  0 on success.
+ * @param power  - output power, expressed as a percentage of maximum, in basis points (10000 is 100%,
+ *                 trn2 firmware reports up to 20000)
+ * @return  0 on success, -EIO if the read failed or returned 0xdeadbeef or all ones.
  */
 int fw_io_device_power_read(void *bar0, u32 *power, unsigned die);
 
@@ -504,13 +466,6 @@ int fw_io_api_version_read(void * bar0, u32 *version);
  * @return  0 on success.
  */
 int fw_io_fw_build_read(void *bar0, u32 *fw_build);
-
-/**
- * fw_io_device_id_write() - Read device id
- * @param bar - to bar
- * @param device_id  - output device id
- */
-void fw_io_device_id_write(void *bar0, u32 device_id);
 
 /**
  * fw_io_get_err_count() - gets the fw io error count
@@ -542,7 +497,7 @@ int fw_io_ecc_read(void *bar0, uint64_t ecc_offset, uint32_t *ecc_err_count);
  * @param offset: byte offset of the register within the misc RAM block (e.g., FW_IO_REG_*_OFFSET)
  * @param val: output register value
  * @param log_error: whether to log an error in dmesg (false for periodic read which will create too much noise)
- * @return 0 on success
+ * @return 0 on success, -EIO if the read failed or returned 0xdeadbeef or all ones
  */
 int fw_io_misc_ram_reg_read(void *bar0, u64 offset, u32 *val, bool log_error);
 
@@ -589,22 +544,9 @@ int fw_io_execute_request(struct fw_io_ctx *ctx, u8 command_id, const u8 *req, u
  * @param req_size: Request size
  * @param resp: Response buffer
  * @param resp_size: Response buffer size
- * @param fw_error_code: set to the FW_IO_* error code from the last response received
- *                       (FW_IO_SUCCESS if none was received)
  * @return 0 on success, negative on failure
  */
-int fw_io_execute_request_new(struct fw_io_ctx *ctx, u8 command_id, const u8 *req, u32 req_size,
-			      u8 *resp, u32 resp_size, u32 *fw_error_code);
-
-/**
- * fw_io_set_max_version() - Advertise the highest misc-ram version the driver supports
- * @param ctx: FWIO context
- * @param max_misc_ram_version: highest misc-ram version whose metrics this driver parses
- * @return 0 if firmware accepted the version, -ENOTSUPP if the running firmware does not
- *         implement SET_MAX_VERSION (predates the HBM layout feature), other negative
- *         value on failure
- */
-int fw_io_set_max_version(struct fw_io_ctx *ctx, u32 max_misc_ram_version);
+int fw_io_execute_request_new(struct fw_io_ctx *ctx, u8 command_id, const u8 *req, u32 req_size, u8 *resp, u32 resp_size);
 
 /**
  * fw_io_calc_crc32() - Compute a CRC32 with the polynomial shared with firmware
@@ -613,6 +555,30 @@ int fw_io_set_max_version(struct fw_io_ctx *ctx, u32 max_misc_ram_version);
  * @return the CRC32 value
  */
 u32 fw_io_calc_crc32(const u8 *data, u32 len);
+
+// firmware features gated by the misc ram version
+enum misc_ram_feature {
+	MISC_RAM_FEATURE_POWER_ABOVE_FULL_SCALE, // firmware reports power utilization above 100%
+	MISC_RAM_FEATURE_FW_METRICS, // firmware publishes the metrics layout
+	MISC_RAM_FEATURE_COUNT,
+};
+
+/**
+ * fw_io_misc_ram_feature_supported() - Whether the device's firmware can provide a feature
+ * @param nd: neuron device
+ * @param feature: the feature
+ *
+ * True while firmware's version is unknown.
+ */
+bool fw_io_misc_ram_feature_supported(struct neuron_device *nd, enum misc_ram_feature feature);
+
+/**
+ * fw_io_report_misc_ram_version() - Tell firmware the misc-ram version the driver runs at
+ * @param nd: neuron device
+ *
+ * Sends min(firmware's version, the driver's). Blocks for seconds, metrics thread context only.
+ */
+void fw_io_report_misc_ram_version(struct neuron_device *nd);
 
 /**
  * fw_io_set_power_profile() - Set power profile
@@ -671,6 +637,27 @@ int fw_io_set_pcie_profile(struct fw_io_ctx *ctx, uint8_t profile);
  * @return 0 on success, negative on failure
  */
 int fw_io_get_pcie_profile(struct fw_io_ctx *ctx, uint8_t *profile);
+
+/**
+ * fw_io_set_host_iatu_regions()
+ * @param ctx: FWIO context
+ * @param entries: Array of iATU entries to be programmed
+ * @param num_entries: size of the entries array
+ * @return 0 on success, negative on failure
+ */
+int fw_io_set_host_iatu_regions(struct fw_io_ctx *ctx, struct fw_io_iatu_entry *entries, uint8_t num_entries);
+
+/**
+ * fw_io_get_num_host_iatu_regions() - Get the number of host iATU regions firmware has programmed
+ * @param ctx: FWIO context
+ * @param num_regions: number of host regions programmed, not counting firmware's
+ *                     internal programming. 0 when secure mode is not active (boot
+ *                     default iATU, or after an FLR).
+ * @return 0 on success, -ENOTSUPP if the firmware predates the query, other
+ *         negative on failure. A failure means the state is unknown, not that
+ *         no regions are programmed.
+ */
+int fw_io_get_num_host_iatu_regions(struct fw_io_ctx *ctx, uint8_t *num_regions);
 
 #endif
 
