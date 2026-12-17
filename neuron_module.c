@@ -23,11 +23,11 @@
 
 MODULE_DESCRIPTION("Neuron Driver");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("2.32.6.0");
+MODULE_VERSION("2.32.27.0");
 MODULE_ALIAS("pci:v00001d0fd00007064sv*sd*bc*sc*i*");
 
-const char driver_version[] = "2.32.6.0";
-const char driver_revision[] = "aab0b2fa6b701eb471de638f847c934818853432";
+const char driver_version[] = "2.32.27.0";
+const char driver_revision[] = "3529cac6bb48b5a8d513190faf02fa899bd031b8";
 
 #ifdef CONFIG_FAULT_INJECTION
 

@@ -6,7 +6,12 @@
 #include <linux/string.h>
 
 #include "neuron_arch.h"
+#include "neuron_device.h"
+#include "neuron_ioctl.h"
 #include "neuron_platform.h"
+
+static_assert(NEURON_PLATFORM_MAX_CONNECTED_DEVICES == NEURON_IOCTL_MAX_CONNECTED_DEVICES,
+	      "platform neighbor tables must fit the NEURON_IOCTL_DEVICE_INFO list");
 
 const char *const trn1_nc_efa_bdf_tbl[32] = {
 	"0000:10:1a.0", "0000:10:1a.0",
@@ -143,4 +148,42 @@ const struct neuron_platform_desc *nplatform_get_platform_desc(const struct neur
 
 	return NULL;
 }
+
+/*
+ * Trn3 PDS (switch) intra-node topology. Each device is linked to its pair partner
+ * (id ^ 1) and to every other device with the same id parity: 8 neighbors, the pair
+ * partner first and the others in ascending order. This is the map neuron-ls uses for
+ * trn3_gen1_ultraserver, in the same order: neuron-ls takes the connection directions
+ * from the order of the list.
+ */
+const u8 trn3pds_connected_devices_tbl[16][NEURON_PLATFORM_MAX_CONNECTED_DEVICES] = {
+	{ 1,  2,  4,  6,  8, 10, 12, 14}, // neuron device 0
+	{ 0,  3,  5,  7,  9, 11, 13, 15}, // neuron device 1
+	{ 3,  0,  4,  6,  8, 10, 12, 14}, // neuron device 2
+	{ 2,  1,  5,  7,  9, 11, 13, 15}, // neuron device 3
+	{ 5,  0,  2,  6,  8, 10, 12, 14}, // neuron device 4
+	{ 4,  1,  3,  7,  9, 11, 13, 15}, // neuron device 5
+	{ 7,  0,  2,  4,  8, 10, 12, 14}, // neuron device 6
+	{ 6,  1,  3,  5,  9, 11, 13, 15}, // neuron device 7
+	{ 9,  0,  2,  4,  6, 10, 12, 14}, // neuron device 8
+	{ 8,  1,  3,  5,  7, 11, 13, 15}, // neuron device 9
+	{11,  0,  2,  4,  6,  8, 12, 14}, // neuron device 10
+	{10,  1,  3,  5,  7,  9, 13, 15}, // neuron device 11
+	{13,  0,  2,  4,  6,  8, 10, 14}, // neuron device 12
+	{12,  1,  3,  5,  7,  9, 11, 15}, // neuron device 13
+	{15,  0,  2,  4,  6,  8, 10, 12}, // neuron device 14
+	{14,  1,  3,  5,  7,  9, 11, 13}, // neuron device 15
+};
+
+/*
+ * Trn3 MAX (switch) intra-server topology. A switch links each of the 4 devices to
+ * the other 3, listed in ascending order. This is the map neuron-ls uses for
+ * trn3_gen2_ultraserver.
+ */
+const u8 trn3max_connected_devices_tbl[4][3] = {
+	{1, 2, 3}, // neuron device 0
+	{0, 2, 3}, // neuron device 1
+	{0, 1, 3}, // neuron device 2
+	{0, 1, 2}, // neuron device 3
+};
 
