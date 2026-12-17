@@ -22,8 +22,6 @@
 #include "share/neuron_driver_shared.h"
 #include "neuron_cdev.h"
 
-#define CONNECTED_DEVICES_MAX_LEN 20
-
 const struct attribute_group *neuron_class_groups[] = {
 	&neuron_soc_group,
 	&efa_group,
@@ -585,21 +583,10 @@ static ssize_t nsysfsmetric_show_nrt_other_metrics(struct nsysfsmetric_metrics *
         int ret = ndhal->ndhal_fw_io.fw_io_topology(nd->fw_io_ctx, nd->pdev->device, nd->device_index, connected_devices, &connected_device_count);
         if (ret)
             return ret;
-        for (i = 0; i < connected_device_count - 1; i++) {
-            offset += snprintf(buf + offset, CONNECTED_DEVICES_MAX_LEN - offset, "%d, ", connected_devices[i]);
-            if (offset >= CONNECTED_DEVICES_MAX_LEN) {
-                pr_err("snprintf failed when showing connected devices\n");
-                return 0;
-            }
-        }
-        if (connected_device_count == 0)
-            offset += snprintf(buf, CONNECTED_DEVICES_MAX_LEN, "\n");
-        else
-            offset += snprintf(buf + offset, CONNECTED_DEVICES_MAX_LEN - offset, "%d\n", connected_devices[connected_device_count - 1]);
-        if (offset >= CONNECTED_DEVICES_MAX_LEN) {
-            pr_err("snprintf failed when showing connected devices\n");
-            return 0;
-        }
+        // Format against the sysfs page, so the list can't be cut to an empty file.
+        for (i = 0; i < connected_device_count; i++)
+            offset += scnprintf(buf + offset, PAGE_SIZE - offset, i ? ", %u" : "%u", connected_devices[i]);
+        offset += scnprintf(buf + offset, PAGE_SIZE - offset, "\n");
         len = offset;
     } else if (attr->metric_id == NON_NDS_ID_TO_SYSFS_METRIC_ID(NON_NDS_OTHER_FW_API_VERSION)) {
         struct neuron_device *nd = sysfs_metrics->nd;

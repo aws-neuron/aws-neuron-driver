@@ -58,9 +58,11 @@ enum neuron_power_stats_status { FOREACH_POWER_STATUS(GENERATE_ENUM) };
 #define NEURON_MIN_POWER_UTIL_BIPS 0
 
 /**
- * The minimum number of power utilization samples needed in a minute for stats to be considered valid
+ * The minimum number of power utilization samples needed in a minute for stats to be considered valid.
+ * Firmware updates power slightly less than once a second, so a wall-clock minute holds 59 or 60
+ * samples; 55 leaves room for about 5 s of late or missed updates.
  */
-#define NEURON_MIN_SAMPLES_PER_PERIOD 60
+#define NEURON_MIN_SAMPLES_PER_PERIOD 55
 
 /*
  * A struct that holds cached data about power utilization, sampled minutely.

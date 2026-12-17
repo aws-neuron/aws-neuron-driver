@@ -93,6 +93,24 @@ struct neuron_efa_bdf_map {
 	u16 count;
 };
 
+// Most neighbors a device can report, the size of the NEURON_IOCTL_DEVICE_INFO list
+// (NEURON_IOCTL_MAX_CONNECTED_DEVICES; checked in neuron_platform.c).
+#define NEURON_PLATFORM_MAX_CONNECTED_DEVICES 8
+
+/**
+ * struct neuron_connected_devices_map - Intra-node neighbor table of a platform.
+ *
+ * @ids:        devices * per_device local device ids. Row d lists the neighbors of
+ *              local device d, in the order they are reported.
+ * @devices:    devices per node the table covers; 0 when the platform has no table.
+ * @per_device: neighbors per device, at most NEURON_PLATFORM_MAX_CONNECTED_DEVICES.
+ */
+struct neuron_connected_devices_map {
+	const u8 *ids;
+	u8 devices;
+	u8 per_device;
+};
+
 struct neuron_platform_routing_config {
 	enum neuron_platform_routing_type type;
 	union {
@@ -118,6 +136,7 @@ struct neuron_platform_desc {
 	u8 max_bars;
 	struct neuron_interconnect_info interconnect;
 	struct neuron_efa_bdf_map nc_efa_bdf_tbl;
+	struct neuron_connected_devices_map connected_devices_tbl;
 	u8 num_sleds_per_server;
 	u8 num_chips_per_sled;
 };
@@ -128,6 +147,8 @@ extern const char *const trn2_nc_efa_bdf_tbl[128];
 extern const char *const trn2n_nc_efa_bdf_tbl[128];
 extern const char *const trn3pd_nc_efa_bdf_tbl[128];
 extern const char *const trn3pds_nc_efa_bdf_tbl[128];
+extern const u8 trn3pds_connected_devices_tbl[16][NEURON_PLATFORM_MAX_CONNECTED_DEVICES];
+extern const u8 trn3max_connected_devices_tbl[4][3];
 
 /**
  * nplatform_get_platform_desc() - Look up the platform descriptor for this instance.

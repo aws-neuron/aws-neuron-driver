@@ -379,6 +379,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.max_bars = 1,
 		.interconnect = { .intra_rack = { .topology = NEURON_INTRA_RACK_TOPOLOGY_SWITCH, .switch_type = NEURON_SWITCH_TYPE_V2 }, .inter_rack = { .topology = NEURON_INTER_RACK_TOPOLOGY_P2P } },
 		.nc_efa_bdf_tbl = { .bdfs = trn3pds_nc_efa_bdf_tbl, .count = sizeof(trn3pds_nc_efa_bdf_tbl) / sizeof(trn3pds_nc_efa_bdf_tbl[0]) },
+		.connected_devices_tbl = { .ids = &trn3pds_connected_devices_tbl[0][0], .devices = ARRAY_SIZE(trn3pds_connected_devices_tbl), .per_device = ARRAY_SIZE(trn3pds_connected_devices_tbl[0]) },
 		.num_sleds_per_server = 8,
 		.num_chips_per_sled = 2,
 	},
@@ -395,6 +396,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.max_bars = 1,
 		.interconnect = { .intra_rack = { .topology = NEURON_INTRA_RACK_TOPOLOGY_SWITCH, .switch_type = NEURON_SWITCH_TYPE_V1 }, .inter_rack = { .topology = NEURON_INTER_RACK_TOPOLOGY_P2P } },
 		.nc_efa_bdf_tbl = { .bdfs = trn3pds_nc_efa_bdf_tbl, .count = sizeof(trn3pds_nc_efa_bdf_tbl) / sizeof(trn3pds_nc_efa_bdf_tbl[0]) },
+		.connected_devices_tbl = { .ids = &trn3pds_connected_devices_tbl[0][0], .devices = ARRAY_SIZE(trn3pds_connected_devices_tbl), .per_device = ARRAY_SIZE(trn3pds_connected_devices_tbl[0]) },
 		.num_sleds_per_server = 8,
 		.num_chips_per_sled = 2,
 	},
@@ -410,6 +412,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.pod_discovery = NEURON_POD_DISCOVERY_TYPE_FW_IO,
 		.max_bars = 2,
 		.interconnect = { .intra_rack = { .topology = NEURON_INTRA_RACK_TOPOLOGY_SWITCH, .switch_type = NEURON_SWITCH_TYPE_V2 }, .inter_rack = { .topology = NEURON_INTER_RACK_TOPOLOGY_P2P } },
+		.connected_devices_tbl = { .ids = &trn3max_connected_devices_tbl[0][0], .devices = ARRAY_SIZE(trn3max_connected_devices_tbl), .per_device = ARRAY_SIZE(trn3max_connected_devices_tbl[0]) },
 		.num_sleds_per_server = 1,
 		.num_chips_per_sled = 4,
 	},
@@ -425,6 +428,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.pod_discovery = NEURON_POD_DISCOVERY_TYPE_FW_IO,
 		.max_bars = 2,
 		.interconnect = { .intra_rack = { .topology = NEURON_INTRA_RACK_TOPOLOGY_SWITCH, .switch_type = NEURON_SWITCH_TYPE_V1 }, .inter_rack = { .topology = NEURON_INTER_RACK_TOPOLOGY_P2P } },
+		.connected_devices_tbl = { .ids = &trn3max_connected_devices_tbl[0][0], .devices = ARRAY_SIZE(trn3max_connected_devices_tbl), .per_device = ARRAY_SIZE(trn3max_connected_devices_tbl[0]) },
 		.num_sleds_per_server = 1,
 		.num_chips_per_sled = 4,
 	},
@@ -467,6 +471,7 @@ static const struct neuron_platform_desc v4_platform_table[] = {
 		.pod_discovery = NEURON_POD_DISCOVERY_TYPE_NONE,
 		.max_bars = 0,
 		.interconnect = { .intra_rack = { .topology = NEURON_INTRA_RACK_TOPOLOGY_SWITCH, .switch_type = NEURON_SWITCH_TYPE_V1 }, .inter_rack = { .topology = NEURON_INTER_RACK_TOPOLOGY_P2P } },
+		.connected_devices_tbl = { .ids = &trn3max_connected_devices_tbl[0][0], .devices = ARRAY_SIZE(trn3max_connected_devices_tbl), .per_device = ARRAY_SIZE(trn3max_connected_devices_tbl[0]) },
 		.num_sleds_per_server = 1,
 		.num_chips_per_sled = 4,
 	},
@@ -705,6 +710,45 @@ static int neuron_pci_device_id_to_rid_map_v4(uint32_t *count, uint32_t *did_to_
 	return 0;
 }
 
+// v3's fw_io_topology, kept for v4 platforms without a neighbor table.
+static int (*fw_io_topology_base)(struct fw_io_ctx *ctx, int pdev_index, int device_id, u32 *connected_device_ids, int *count);
+
+/**
+ * fw_io_topology_v4() - Discovers devices connected to the given device.
+ *
+ * Looks the neighbors up in the platform descriptor's connected_devices_tbl.
+ * Platforms without a table (the torus trn3p) keep v3's answer, the Trn2 table.
+ *
+ * @ctx: FWIO context of the device for which topology
+ * @pdev_index: the pci device id
+ * @device_id: The index of the neuron device
+ * @connected_device_ids: Connected device IDs are stored here, must hold
+ *                        NEURON_PLATFORM_MAX_CONNECTED_DEVICES entries.
+ * @count: Number of devices connected to the given device.
+ *
+ * @return int: 0 on success. -1 on failure
+ */
+static int fw_io_topology_v4(struct fw_io_ctx *ctx, int pdev_index, int device_id, u32 *connected_device_ids, int *count)
+{
+	const struct neuron_connected_devices_map *m = &ndhal->ndhal_arch.platform->connected_devices_tbl;
+	int local, base, i;
+
+	if (m->devices == 0)
+		return fw_io_topology_base(ctx, pdev_index, device_id, connected_device_ids, count);
+
+	// Like v3: nodes that don't hold whole copies of the table report no neighbors.
+	*count = 0;
+	if (total_neuron_devices == 0 || total_neuron_devices % m->devices != 0)
+		return 0;
+
+	local = device_id % m->devices;
+	base = device_id - local;
+	for (i = 0; i < m->per_device; i++)
+		connected_device_ids[i] = base + m->ids[local * m->per_device + i];
+	*count = m->per_device;
+	return 0;
+}
+
 /**
  * ndhal_register_funcs_v4() - initialize the dhal for v4 chips
  *
@@ -730,6 +774,8 @@ int ndhal_register_funcs_v4(void) {
 	ndhal->ndhal_fw_io.feature_min_misc_ram_ver[MISC_RAM_FEATURE_FW_METRICS] = 0x19;
 	ndhal->ndhal_pci.neuron_pci_get_device_id = neuron_pci_get_device_id_v4;
 	ndhal->ndhal_pci.neuron_pci_device_id_to_rid_map = neuron_pci_device_id_to_rid_map_v4;
+	fw_io_topology_base = ndhal->ndhal_fw_io.fw_io_topology;
+	ndhal->ndhal_fw_io.fw_io_topology = fw_io_topology_v4;
 	ndhal->ndhal_npe.npe_neighbor_eng_ids = npe_neighbor_eng_ids_v4;
 	ndhal->ndhal_mpset.mpset_set_dram_and_mpset_info = mpset_set_dram_and_mpset_info_v4;
 	ndhal->ndhal_mmap.dm_mmap_special = dm_mmap_special_v4;
